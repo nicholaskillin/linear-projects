@@ -27,7 +27,8 @@ test("a field can mix none, me and IDs, and is not mixes them too", () => {
   const is = { field: "assignee", negate: false, values: [NONE, ME, "u1"] };
   assert.deepEqual(toFilter([is]), { or: [{ assignee: { null: true } }, { assignee: { isMe: { eq: true } } }, { assignee: { id: { in: ["u1"] } } }] });
   const isNot = { field: "project", negate: true, values: [NONE, "p1"] };
-  assert.deepEqual(toFilter([isNot]), { and: [{ project: { null: false } }, { project: { id: { nin: ["p1"] } } }] });
+  assert.deepEqual(toFilter([isNot]), { and: [{ and: [{ project: { null: false } }, { project: { id: { nin: ["p1"] } } }] }] });
+  assert.deepEqual(toConditions(toFilter([isNot])), [isNot]);
   assert.deepEqual(toConditions(toFilter([is, isNot])), [is, isNot]);
   const blocked = { field: "blocked", negate: false, values: [BLOCKED] };
   assert.deepEqual(toConditions(toFilter([blocked])), [blocked]);
@@ -49,6 +50,7 @@ test("each field reads back the filter it writes", () => {
     { field: "status", negate: false, values: ["Todo", "In Progress"] },
     { field: "priority", negate: true, values: [0, 4] },
     { field: "milestone", negate: false, values: ["m1"] },
+    { field: "projectLabel", negate: false, values: ["pl1"] },
   ];
   const filter = toFilter(conditions);
   assert.deepEqual(filter.and[2], { labels: { some: { id: { in: ["l1"] } } } });
@@ -58,6 +60,21 @@ test("each field reads back the filter it writes", () => {
   const without = { field: "label", negate: true, values: ["l1"] };
   assert.deepEqual(toFilter([without]), { labels: { every: { id: { nin: ["l1"] } } } });
   assert.deepEqual(toConditions(toFilter([without])), [without]);
+  assert.deepEqual(filter.and[7], { project: { labels: { some: { id: { in: ["pl1"] } } } } });
+  const notCore = { field: "projectLabel", negate: true, values: ["pl1"] };
+  assert.deepEqual(toFilter([notCore]), { project: { labels: { every: { id: { nin: ["pl1"] } } } } });
+  assert.deepEqual(toConditions(toFilter([notCore])), [notCore]);
+});
+
+test("a project label condition can also match issues with no project", () => {
+  const coreOrNone = { field: "projectLabel", negate: false, values: ["pl1", NONE] };
+  assert.deepEqual(toFilter([coreOrNone]), { or: [{ project: { null: true } }, { project: { labels: { some: { id: { in: ["pl1"] } } } } }] });
+  const team = { field: "team", negate: false, values: ["CAL"] };
+  assert.deepEqual(toConditions(toFilter([team, coreOrNone])), [team, { ...coreOrNone, values: [NONE, "pl1"] }]);
+  const neither = { field: "projectLabel", negate: true, values: [NONE, "pl1"] };
+  assert.deepEqual(toFilter([neither]), { and: [{ and: [{ project: { null: false } }, { project: { labels: { every: { id: { nin: ["pl1"] } } } } }] }] });
+  assert.deepEqual(toConditions(toFilter([neither])), [neither]);
+  assert.deepEqual(toConditions({ project: { null: true } }), [{ field: "project", negate: false, values: [NONE] }]);
 });
 
 test("conditions with no values are left out, and none at all gives an empty filter", () => {

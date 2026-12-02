@@ -14,6 +14,7 @@ export const FIELDS = [
   { key: "project", label: "Project", none: "No project" },
   { key: "team", label: "Team" },
   { key: "label", label: "Label" },
+  { key: "projectLabel", label: "Project label", none: "No project" },
   { key: "assignee", label: "Assignee", none: "No one" },
   { key: "status", label: "Status" },
   { key: "priority", label: "Priority" },
@@ -50,6 +51,18 @@ function comparison(c) {
   return null;
 }
 
+// "is" matches when some label is one of the values; "is not" when every label is none of them.
+function labelCondition(field, collection) {
+  const [quantifier, inner] = only(collection) ?? [];
+  const [idKey, c] = only(inner) ?? [];
+  const cmp = idKey === "id" ? comparison(c) : null;
+  if (quantifier === "some" && cmp && !cmp.negate) return { field, negate: false, values: cmp.values };
+  if (quantifier === "every" && cmp?.negate) return { field, negate: true, values: cmp.values };
+  return null;
+}
+
+const labelsFilter = (negate, values) => (negate ? { every: { id: { nin: values } } } : { some: { id: { in: values } } });
+
 // One filter item with one kind of value, for example { assignee: { null: true } }.
 function parsePart(item) {
   const [key, value] = only(item) ?? [];
@@ -57,14 +70,8 @@ function parsePart(item) {
     const cmp = comparison(value);
     return cmp && typeof cmp.values[0] === "boolean" ? { field: "blocked", negate: cmp.values[0] === cmp.negate, values: [BLOCKED] } : null;
   }
-  if (key === "labels") {
-    const [quantifier, inner] = only(value) ?? [];
-    const [idKey, c] = only(inner) ?? [];
-    const cmp = idKey === "id" ? comparison(c) : null;
-    if (quantifier === "some" && cmp && !cmp.negate) return { field: "label", negate: false, values: cmp.values };
-    if (quantifier === "every" && cmp?.negate) return { field: "label", negate: true, values: cmp.values };
-    return null;
-  }
+  if (key === "labels") return labelCondition("label", value);
+  if (key === "project" && only(value)?.[0] === "labels") return labelCondition("projectLabel", value.labels);
   const fields = Object.keys(PATHS).filter((f) => PATHS[f][0] === key);
   if (!fields.length) return null;
   if (!PATHS[fields[0]][1]) {
@@ -88,7 +95,9 @@ function parsePart(item) {
 function parseItem(item) {
   const [key, value] = only(item) ?? [];
   if ((key === "or" || key === "and") && Array.isArray(value) && value.length > 1) {
-    const parts = value.map(parsePart);
+    // { project: { null } } alone is the Project condition, but beside project labels it is their NONE.
+    const raw = value.map(parsePart), withLabels = raw.some((p) => p?.field === "projectLabel");
+    const parts = raw.map((p) => (withLabels && p?.field === "project" && p.values[0] === NONE ? { ...p, field: "projectLabel" } : p));
     if (parts.some((p) => !p || p.field !== parts[0].field || p.negate !== (key === "and"))) return null;
     return { field: parts[0].field, negate: key === "and", values: parts.flatMap((p) => p.values) };
   }
@@ -110,7 +119,13 @@ export function toConditions(filter) {
 
 function toItem({ field, negate, values }) {
   if (field === "blocked") return { hasBlockedByRelations: { eq: !negate } };
-  if (field === "label") return negate ? { labels: { every: { id: { nin: values } } } } : { labels: { some: { id: { in: values } } } };
+  if (field === "label") return { labels: labelsFilter(negate, values) };
+  if (field === "projectLabel") {
+    const ids = values.filter((v) => v !== NONE), parts = [];
+    if (values.includes(NONE)) parts.push({ project: { null: !negate } });
+    if (ids.length) parts.push({ project: { labels: labelsFilter(negate, ids) } });
+    return parts.length === 1 ? parts[0] : { [negate ? "and" : "or"]: parts };
+  }
   const [key, sub] = PATHS[field];
   const ids = values.filter((v) => v !== NONE && v !== ME), parts = [];
   if (values.includes(NONE)) parts.push({ [key]: { null: !negate } });
@@ -126,7 +141,9 @@ function toItem({ field, negate, values }) {
 // poll refuses: it would find every issue in the workspace.
 export function toFilter(conditions) {
   const items = conditions.filter((c) => c.values.length).map(toItem);
-  return items.length === 1 ? items[0] : items.length ? { and: items } : {};
+  // A lone "is not" condition with several kinds of value is an `and` itself, which would read back as a
+  // list of conditions, so it stays inside the outer `and`.
+  return items.length === 1 && !items[0].and ? items[0] : items.length ? { and: items } : {};
 }
 
 export function toggleValue(values, value) {

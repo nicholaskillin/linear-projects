@@ -6,7 +6,7 @@ The panel is for settings only. To read and change issues in Herdr, use the `lin
 
 ## How it works
 
-- **Queues.** "+ New queue" starts from a Linear project or team, or from scratch. A queue's page edits its conditions (Project, Team, Label, Assignee, Status, Priority, Milestone, Blocked) and shows the issues they match now. New queues start with "Assignee is No one, Me", "Status is To Do" and "Blocked is not".
+- **Queues.** "+ New queue" starts from a Linear project or team, or from scratch. A queue's page edits its conditions (Project, Team, Label, Project label, Assignee, Status, Priority, Milestone, Blocked) and shows the issues they match now. New queues start with "Assignee is No one, Me", "Status is To Do" and "Blocked is not".
 - **Polls.** Each poll closes the spaces of Done and Canceled issues, then starts ready issues in the free slots. Ready means the queue matches the issue and the issue has no space yet. Your issues start first, then unassigned ones. A start assigns the issue to you and sets it In Progress.
 - **Moves.** "Move ▾" on a running issue starts it again on the other host, in another repo, or both, from its pushed branch. It refuses while any work is not pushed.
 - **Settings.** The gear opens the agent command, the skill and its `SKILL.md`, the first-message template, and the cloud setup.
@@ -40,6 +40,18 @@ To update, run `git pull && ./install.sh`. Coming from 1.x, the install script s
 Set a queue's "Run on" to Cloud to give each issue its own Planning Center cloud instance. You need the [cloud-agent CLI](https://github.com/planningcenter/cloud-agent-cli) and a current `pco aws-login`. The agent works on the issue's branch in the instance's main checkout. When the issue is done, the poll ends the instance, unless a checkout on it has work that is not pushed.
 
 An instance costs money while it runs. If you close a cloud issue's space by hand, end its instance with `cloud-agent hc delete -s <issue ID in lower case>`.
+
+### Conversation backups
+
+An instance keeps the agent's conversation only on its own disk. So each poll copies the new part of each cloud agent's conversation to `~/.config/herdr-app/linear-queues-transcripts/<issue ID>/`. A move also backs up the conversation first, on either host.
+
+- **Resume.** When an issue with a backup starts again, the new agent runs `claude --resume` on the backup. Its next message is the resume note from Settings, not the first message. This applies to polls, moves and Restart. With an agent command other than `claude`, the agent starts a new conversation.
+- **Lost agents.** A queue's page lists under "Lost" each cloud agent whose space or instance is gone while its issue is open. An instance can end while its space stays open, and the mod then also shows a notification. Restart starts a new agent on an instance named after the issue. If AWS no longer has the old instance, Restart first closes its space and removes its machine.
+- **Limits.** A backup is only as new as the last poll. Work that was not pushed is lost with the instance. When the issue closes, the poll deletes its backups.
+
+### AWS login
+
+Herdr reaches each instance through your AWS login, so when the login expires, all cloud machines become unreachable. The instances and their agents keep running. The mod then shows a notification and a "Log in to AWS" banner at the top of the panel. The button runs `pco aws-login --profile planningcenter-cloud-agents`, which opens your browser. After you approve the login, Herdr connects to the machines again by itself. Until then, polls do not start or end cloud agents. Local agents are not affected.
 
 ## Notes
 

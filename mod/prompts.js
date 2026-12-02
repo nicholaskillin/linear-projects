@@ -8,6 +8,10 @@ const CLOUD_NOTE = "You run on a cloud agent instance that holds only this issue
 // After a move to another host or repo, the new agent gets this. {{from}} says where the work was.
 const HANDOFF_NOTE = "Another agent already worked on this issue, on {{from}}. Its work is pushed on the issue's branch. Before you change anything, read the branch's commits and any pull request for it, then continue the work.";
 
+// When the mod has a backup of the issue's earlier conversation, the new agent resumes it and gets
+// this as its next message, not the first message. {{from}} says where the earlier session ran.
+const RESUME_NOTE = "This conversation continues in a new session. The earlier session ran on {{from}}. Only the work pushed on the issue's branch came with it: changes that were not committed, commits that were not pushed, and files outside the repo are gone. {{location}} Run git status and git log to see what is here, then continue the work.";
+
 export const PLACEHOLDERS = [
   ["{{skill}}", "the skill's command, for example /start-issue CAL-123; empty with no skill"],
   ["{{location}}", "the local note or the cloud note"],
@@ -24,6 +28,7 @@ export const DEFAULT_PROMPTS = {
   localNote: LOCAL_NOTE,
   cloudNote: CLOUD_NOTE,
   handoffNote: HANDOFF_NOTE,
+  resumeNote: RESUME_NOTE,
   // Any prompt on a new instance stops the agent and loses its first message. Onboarding asks about
   // trust even for a trusted folder.
   cloudSetup: { approveMcpServers: true, skipOnboarding: true, trustFolder: true },
@@ -48,6 +53,7 @@ export function parsePrompts(raw = {}) {
     localNote: text(raw.firstMessage?.localNote, DEFAULT_PROMPTS.localNote),
     cloudNote: text(raw.firstMessage?.cloudNote, DEFAULT_PROMPTS.cloudNote),
     handoffNote: text(raw.firstMessage?.handoffNote, DEFAULT_PROMPTS.handoffNote),
+    resumeNote: text(raw.firstMessage?.resumeNote, DEFAULT_PROMPTS.resumeNote),
     cloudSetup: Object.fromEntries(Object.entries(DEFAULT_PROMPTS.cloudSetup).map(([k, d]) => [k, typeof setup[k] === "boolean" ? setup[k] : d])),
   };
 }
@@ -56,7 +62,7 @@ export function parsePrompts(raw = {}) {
 export function promptsToConfig(p) {
   return {
     agentCommand: p.command, skill: p.skill, comments: p.comments,
-    firstMessage: { template: p.template, localNote: p.localNote, cloudNote: p.cloudNote, handoffNote: p.handoffNote }, cloudSetup: { ...p.cloudSetup },
+    firstMessage: { template: p.template, localNote: p.localNote, cloudNote: p.cloudNote, handoffNote: p.handoffNote, resumeNote: p.resumeNote }, cloudSetup: { ...p.cloudSetup },
   };
 }
 
@@ -91,14 +97,17 @@ function issueBlock(issue, comments) {
 
 // The agent's first message. An empty placeholder can leave blank lines, so runs of them become one.
 // `from` is set after a move, for example "a cloud instance, in calendar". A template with no
-// {{handoff}} gets the note at its end.
-export function startTask(issue, prompts = DEFAULT_PROMPTS, { cloud = false, from = null } = {}) {
+// {{handoff}} gets the note at its end. A `resumed` agent already has the issue in its conversation, so
+// it gets only the resume note.
+export function startTask(issue, prompts = DEFAULT_PROMPTS, { cloud = false, from = null, resumed = false } = {}) {
+  const location = cloud ? prompts.cloudNote : prompts.localNote;
+  if (resumed) return prompts.resumeNote.replaceAll("{{from}}", from ?? "another host").replaceAll("{{location}}", location).trim();
   const handoff = from ? prompts.handoffNote.replaceAll("{{from}}", from) : "";
   const template = handoff && !prompts.template.includes("{{handoff}}") ? `${prompts.template}\n\n{{handoff}}` : prompts.template;
   const values = {
     "{{handoff}}": handoff,
     "{{skill}}": prompts.skill ? `/${prompts.skill} ${issue.identifier}` : "",
-    "{{location}}": cloud ? prompts.cloudNote : prompts.localNote,
+    "{{location}}": location,
     "{{issue}}": issueBlock(issue, prompts.comments),
     "{{id}}": issue.identifier, "{{title}}": issue.title, "{{branch}}": issue.branchName ?? "", "{{url}}": issue.url ?? "",
   };

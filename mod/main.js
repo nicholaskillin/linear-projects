@@ -6,7 +6,7 @@ import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar }
 import { spaces, panes, agents, machines, run, exec, hc, home, appHome, readTextFile, writeTextFile, shared, setShared, theme, nextCommand, notify } from "herdr";
 import { loadApiKey, gql } from "./api.js";
 import {
-  VIEWER_QUERY, TEAM_PROJECTS_QUERY, LABELS_QUERY, USERS_QUERY, MILESTONES_QUERY, UPDATE_ISSUE, QUEUE_ISSUES_QUERY, ISSUE_QUERY, ISSUE_STATE_QUERY, BRANCH_ISSUE_QUERY, TEAM_STATES_QUERY, MAX_PAGES,
+  VIEWER_QUERY, TEAM_PROJECTS_QUERY, LABELS_QUERY, PROJECT_LABELS_QUERY, USERS_QUERY, MILESTONES_QUERY, UPDATE_ISSUE, QUEUE_ISSUES_QUERY, ISSUE_QUERY, ISSUE_STATE_QUERY, BRANCH_ISSUE_QUERY, TEAM_STATES_QUERY, MAX_PAGES,
   PROJECT_GROUPS, CLOSED_STATE_TYPES, parseTeamViews, parseProject, parseIssue, sortStates, groupBy, byName, identifierOf,
   shortDate, ago, claimInput,
 } from "./linear.js";
@@ -19,6 +19,7 @@ import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToCon
 import { issueTabs, readyIssues, pickupOrder, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, colorFor } from "./orchestrator.js";
 import { openUrl } from "./open.js";
 import { HOSTS, AWS_PROFILE, parseHost, machineName, isCloudSpace, setupScript, folderFrom, workCheckScript, instanceWorkCheckScript, workAtRisk } from "./cloud.js";
+import { TRANSCRIPTS_DIR, projectDirName, backupScript, restoreScript, sessionFrom, canResume, resumeArgv } from "./transcripts.js";
 
 // Before 2.0, a queue, then a project, could have a space of its own: linked by these keys, or by its name.
 const OLD_LINKS_KEY = "linear-projects.links"; // { "<space id>": "<project id>" }
@@ -149,6 +150,18 @@ const issueQueueOf = (space) => {
   return ident ? (shared(ISSUE_PROJECTS_KEY) ?? {})[ident] ?? null : null;
 };
 
+// The backups of an issue's conversations, and where its agent ran (origin.json: { host, repo }). The
+// identifier names a folder that a cleanup deletes, so it must be an issue ID and nothing more.
+const ISSUE_ID = /^[A-Z][A-Z0-9]*-\d+$/;
+function transcriptDir(ident) {
+  if (!ISSUE_ID.test(ident)) throw new Error(`${ident} is not an issue ID`);
+  return `${appHome()}/${TRANSCRIPTS_DIR}/${ident}`;
+}
+
+// Where an agent ran, for the handoff and resume notes.
+const fromText = ({ host, repo }, { gone = false } = {}) =>
+  `${host === "cloud" ? `a cloud instance${gone ? " that no longer exists" : ""}` : "this computer"}${repo ? `, in ${repo}` : ""}`;
+
 const nextHost = (current) => [null, ...HOSTS][([null, ...HOSTS].indexOf(current) + 1) % (HOSTS.length + 1)];
 // Remote repos sit in the same folder under the instance's home; an absolute local codeDir cannot apply there.
 const remoteCodeDir = () => (config.codeDir.startsWith("/") ? "Code" : config.codeDir);
@@ -172,7 +185,8 @@ async function listRepos() {
 const AGENT_BUSY = ["working", "blocked"];
 const CLOUD_AGENT = "cloud-agent";
 const AWS_CHECK_MS = 5 * 60 * 1000;
-const AWS_EXPIRED = "Your AWS login for cloud agents has expired, or the aws command is missing. Run `pco aws-login`, then try again.";
+const AWS_RECHECK_MS = 60 * 1000;
+const AWS_EXPIRED = "Your AWS login for cloud agents has expired, or the aws command is missing. Press Log in to AWS at the top of this panel, then try again.";
 
 async function git(cwd, args, timeout = 30000) {
   const r = await exec("git", ["-C", cwd, ...args], { timeout });
@@ -224,6 +238,12 @@ export default class LinearProjects extends View {
     this.sweptAt = 0;
     this.notes = new Set(); // noteOnce keys
     this.awsCheckedAt = 0;
+    this.awsWatchedAt = 0;
+    this.awsExpired = false; // the last login check failed: the panel shows the Log in to AWS banner
+    this.awsLoggingIn = false;
+    this.cloudMachines = []; // `hc machine ls` entries for cloud-agent instances, for the Lost list
+    this.goneMachines = new Set(); // unreachable cloud machines whose instance AWS no longer has
+    this.goneCheckedAt = 0;
     this.repos = null; this.reposError = null; // null: not loaded yet
     // install.sh copies the repo's VERSION file into the mod's folder.
     cx.spawn(async (cx) => {
@@ -236,6 +256,10 @@ export default class LinearProjects extends View {
       try { await loadConfig(); } catch (e) { notify({ title: "Linear Queues settings", body: String(e.message ?? e), level: "error" }); }
       this.loadRepos(cx);
       await this.loadQueues(cx);
+      await this.loadCloudMachines();
+      await this.watchAwsLogin();
+      await this.findGoneInstances();
+      cx.notify();
     });
     this.repoPicker = null; // { target, current, fallback }
     this.repoFilter = InputState.new({ placeholder: "Filter repos" });
@@ -245,7 +269,7 @@ export default class LinearProjects extends View {
     this.confirmDelete = null; // a queue id
     this.confirmStartOver = null; // a queue id
     this.matches = new Map(); // queue id -> { key, issues, error }: the open issues its filter finds
-    this.optionLists = new Map(); // "label", "assignee", "status" or "milestone:<project ids>" -> { items, error }
+    this.optionLists = new Map(); // "label", "projectLabel", "assignee", "status" or "milestone:<project ids>" -> { items, error }
     // The condition editors: a queue's filter, and the "New queue" project filters. Each has a key.
     this.condPicker = null; // { key, field }: the value picker that is open
     this.pending = null; // { key, field, negate }: a condition with no value yet, so not saved
@@ -262,8 +286,9 @@ export default class LinearProjects extends View {
     this.localNoteInput = TextareaState.new({ placeholder: "Note for agents on this computer" }); this.localNoteInput.set_auto_grow(2, 8);
     this.cloudNoteInput = TextareaState.new({ placeholder: "Note for agents on cloud instances" }); this.cloudNoteInput.set_auto_grow(2, 8);
     this.handoffNoteInput = TextareaState.new({ placeholder: "Note for an agent after a move" }); this.handoffNoteInput.set_auto_grow(2, 8);
+    this.resumeNoteInput = TextareaState.new({ placeholder: "Message for an agent that resumes a conversation" }); this.resumeNoteInput.set_auto_grow(2, 8);
     this.skillInput = TextareaState.new({ placeholder: "SKILL.md" }); this.skillInput.set_auto_grow(8, 30);
-    for (const input of [this.commandInput, this.templateInput, this.localNoteInput, this.cloudNoteInput, this.handoffNoteInput, this.skillInput]) {
+    for (const input of [this.commandInput, this.templateInput, this.localNoteInput, this.cloudNoteInput, this.handoffNoteInput, this.resumeNoteInput, this.skillInput]) {
       input.on("change", (_e, cx) => cx.notify());
     }
     this.commandInput.on("submit", (_e, cx) => this.saveCommand(cx));
@@ -275,7 +300,7 @@ export default class LinearProjects extends View {
     this.polls = new Map(); // queue id -> { at, result }; the clock starts when the mod loads
     cx.timer.every(1000, (cx) => { if (this.polling.size) cx.notify(); }); // the elapsed times
     cx.timer.every(POLL_CHECK_MS, (cx) => {
-      cx.spawn(async (cx) => { await this.loadQueues(cx); this.syncSpaceColors(); this.pollDueQueues(cx); cx.notify(); });
+      cx.spawn(async (cx) => { await this.loadQueues(cx); this.syncSpaceColors(); this.pollDueQueues(cx); await this.loadCloudMachines(); await this.watchAwsLogin(); await this.findGoneInstances(); cx.notify(); });
     });
     this.refreshProjects(cx);
     cx.spawn(async (cx) => {
@@ -488,23 +513,27 @@ export default class LinearProjects extends View {
       if (!CLOSED_STATE_TYPES.includes(issue.state.type)) { report.log(`${ident} is still open, so its space stays.`); continue; }
       const agent = agents().find((a) => a.tab === tab.id);
       if (agent && AGENT_BUSY.includes(agent.status)) { report.log(`${ident} is closed, but its agent is ${agent.status}. The next poll tries again.`); continue; }
+      if (isCloudSpace(tabSpace) && this.awsExpired) { report.log(`${ident} is closed, but your AWS login expired. Its cloud agent ends after you log in.`); continue; }
       report.step(`Cleaning up ${ident}`);
       const done = isCloudSpace(tabSpace) ? await this.cleanUpCloud(tabSpace, ident, issue.branchName, report) : await this.cleanUpIssueSpace(tabSpace, ident, issue.branchName);
-      if (done) { cleaned.push(ident); setIssueOverride(ident, null); report.log(`Cleaned up ${ident}.`); }
+      if (done) { cleaned.push(ident); setIssueOverride(ident, null); await this.dropTranscripts(ident); report.log(`Cleaned up ${ident}.`); }
     }
     const swept = await this.sweepOrphans(report);
     const ended = await this.sweepCloudMachines(report);
+    await this.backUpCloudAgents(queueSpaces.filter((s) => !cleaned.includes(identifierOf(s))), report);
 
     const openTabs = tabs.length - cleaned.length;
     const tabIdents = new Set(spaces().flatMap((s) => s.tabs.map(identifierOf)).filter(Boolean));
-    const ready = readyIssues(issues, { tabIdents, viewerId: this.viewerId }), free = Math.max(0, maxAgents - openTabs);
+    const ready = readyIssues(issues, { tabIdents, viewerId: this.viewerId }).filter((i) => !this.moving.has(i.identifier)), free = Math.max(0, maxAgents - openTabs);
     const picks = ready.slice(0, free);
     if (!ready.length) report.log("No issue is ready: each one the filter finds already has a space.");
     else if (!free) report.log(`${ready.length} ready, but all ${maxAgents} slots are in use.`);
     else report.log(`${ready.length} ready and ${free} free slot${free === 1 ? "" : "s"}: starting ${picks.map((i) => i.identifier).join(", ")}.`);
     const started = [];
     for (const issue of picks) {
-      const startedAt = Date.now(), where = this.hostFor(queueId, issue.identifier) === "cloud" ? "on a cloud instance" : "on this computer";
+      const cloud = this.hostFor(queueId, issue.identifier) === "cloud";
+      if (cloud && this.awsExpired) { report.log(`${issue.identifier} waits: your AWS login expired, so it cannot start on a cloud instance.`); continue; }
+      const startedAt = Date.now(), where = cloud ? "on a cloud instance" : "on this computer";
       try {
         await this.startIssue(issue, queueId, report);
         report.step(`${issue.identifier}: setting it In Progress in Linear`);
@@ -578,6 +607,15 @@ export default class LinearProjects extends View {
   // A cloud issue's space and instance end together. The agent can move to another repo on the
   // instance, so the check covers the space's folder and every checkout on the issue's branch.
   async cleanUpCloud(space, ident, branch, report = NO_REPORT) {
+    // The work check can never reach an instance that AWS no longer has, so it would keep the space forever.
+    if (await this.instanceGone(space.machine)) {
+      run("space.close", { id: space.id, confirmed: true });
+      forgetSpaceColor(space.id);
+      await this.forgetMachine(space.machine);
+      setIssueQueue(ident, null);
+      report.log(`${ident}: AWS no longer has its instance, so only its space and machine go.`);
+      return true;
+    }
     report.step(`${ident}: checking the instance for work that is not pushed`);
     if (!(await this.instanceCanEnd(space.machine, ident, workCheckScript(space.folder), report))) return false;
     if (branch && !(await this.instanceCanEnd(space.machine, ident, instanceWorkCheckScript(remoteCodeDir(), branch), report))) return false;
@@ -601,19 +639,109 @@ export default class LinearProjects extends View {
       const inUse = new Set(spaces().map((s) => s.machine).filter(Boolean)), ended = [];
       for (const { name, target } of JSON.parse(listed.stdout).machines ?? []) {
         const ident = name.toUpperCase();
-        if (!target?.startsWith("cloud-agent-") || inUse.has(name) || this.starting.has(ident)) continue;
+        if (!target?.startsWith("cloud-agent-") || inUse.has(name) || this.starting.has(ident) || this.moving.has(ident)) continue;
         const issue = (await gql(this.apiKey, ISSUE_STATE_QUERY, { id: ident }).catch(() => null))?.issue;
         if (!issue?.branchName || !CLOSED_STATE_TYPES.includes(issue.state.type)) continue;
-        report.step(`${ident}: checking its instance, which has no space, for work that is not pushed`);
-        if (!(await this.instanceCanEnd(name, ident, instanceWorkCheckScript(remoteCodeDir(), issue.branchName), report))) continue;
-        report.step(`${ident}: terminating its instance`);
-        await this.endInstance(name, ident);
+        // Its work check can never reach an instance that AWS no longer has, so only the machine goes.
+        if (await this.instanceGone(name)) {
+          await this.forgetMachine(name);
+          setIssueQueue(ident, null);
+        } else {
+          report.step(`${ident}: checking its instance, which has no space, for work that is not pushed`);
+          if (!(await this.instanceCanEnd(name, ident, instanceWorkCheckScript(remoteCodeDir(), issue.branchName), report))) continue;
+          report.step(`${ident}: terminating its instance`);
+          await this.endInstance(name, ident);
+        }
         setIssueOverride(ident, null);
+        await this.dropTranscripts(ident);
         ended.push(ident);
         report.log(`Ended the cloud agent for ${ident}, whose space was gone.`);
       }
       return ended;
     } finally { this.sweepingCloud = false; }
+  }
+
+  // The cloud-agent machines, for the Lost list. A failed read keeps the last list.
+  async loadCloudMachines() {
+    const listed = await hc(["machine", "ls", "--json"]).catch(() => null);
+    if (listed?.code !== 0) return;
+    try { this.cloudMachines = (JSON.parse(listed.stdout).machines ?? []).filter((m) => m.target?.startsWith("cloud-agent-")); } catch { /* the next read tries again */ }
+  }
+
+  // A queue's cloud agents whose space is gone, or whose instance is gone, while their issue is open:
+  // the agent exited, or the instance ended. A closed issue's machine goes in the next poll.
+  lostAgents(queueId) {
+    const inUse = new Set(spaces().map((s) => s.machine).filter(Boolean)), queues = shared(ISSUE_PROJECTS_KEY) ?? {};
+    return this.cloudMachines
+      .map((m) => ({ ...m, ident: m.name.toUpperCase(), gone: this.goneMachines.has(m.name) }))
+      .filter((m) => (m.gone || !inUse.has(m.name)) && queues[m.ident] === queueId && (this.moving.has(m.ident) || !this.starting.has(m.ident)));
+  }
+
+  // An instance can end while its space stays open: nothing then runs behind the space, and only the
+  // Lost list's Restart brings the agent back. AWS is asked at most once a minute.
+  async findGoneInstances() {
+    const unreachable = this.cloudMachines.filter((m) => m.state === "unreachable").map((m) => m.name);
+    if (!unreachable.length) { this.goneMachines.clear(); return; }
+    if (this.awsExpired || Date.now() - this.goneCheckedAt < AWS_RECHECK_MS) return;
+    this.goneCheckedAt = Date.now();
+    const gone = new Set();
+    for (const name of unreachable) if (await this.instanceGone(name)) gone.add(name);
+    for (const name of gone) {
+      if (!this.goneMachines.has(name)) this.noteOnce(`${name}:gone`, `The cloud instance for ${name.toUpperCase()} ended`, "Its agent no longer runs. Press Restart under Lost on its queue's page to start a new agent that resumes the conversation.");
+    }
+    this.goneMachines = gone;
+  }
+
+  // While Herdr reaches a cloud agent, each poll copies the new part of its conversation to this
+  // computer. A failed copy keeps the last backup, and the next poll tries again.
+  async backUpCloudAgents(queueSpaces, report = NO_REPORT) {
+    const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name));
+    for (const s of queueSpaces.filter((s) => isCloudSpace(s) && ready.has(s.machine))) {
+      const ident = identifierOf(s);
+      report.step(`${ident}: backing up its conversation`);
+      try { await this.backUpTranscript(ident, s); }
+      catch (e) { report.log(String(e.message ?? e), "error"); }
+    }
+  }
+
+  // `space` gives the machine (null: this computer) and the folder that the agent started in. On a cloud
+  // instance, which holds only this issue, the newest transcript is the issue's.
+  async backUpTranscript(ident, { machine = null, folder = null }) {
+    const dest = transcriptDir(ident);
+    const script = backupScript({ machine, project: machine ? "*" : projectDirName(folder), dest });
+    const r = await exec("bash", ["-c", script], { timeout: 600000 }).catch((e) => ({ code: -1, stderr: String(e.message ?? e) }));
+    if (r.code !== 0) throw new Error(`Could not back up the conversation of ${ident}: ${(r.stderr || r.stdout || "").trim()}`);
+    if (r.stdout.trim() === "none") return;
+    const origin = JSON.stringify({ host: machine ? "cloud" : "local", repo: repoOfFolder(folder) });
+    await exec("bash", ["-c", 'printf "%s\\n" "$1" > "$2"', "sh", origin, `${dest}/origin.json`]);
+  }
+
+  async transcriptOrigin(ident) {
+    try { return JSON.parse(await readTextFile(`${transcriptDir(ident)}/origin.json`) ?? "null"); } catch { return null; }
+  }
+
+  async resumedFrom(ident) {
+    const origin = await this.transcriptOrigin(ident);
+    return origin ? fromText(origin) : null;
+  }
+
+  // Puts the issue's newest backup where Claude finds it in `folder` on `machine`. Returns the
+  // session ID to resume, or null for a new conversation.
+  async restoreTranscript(ident, argv, { machine = null, folder }, report = NO_REPORT) {
+    if (!canResume(argv)) return null;
+    const r = await exec("bash", ["-c", restoreScript({ machine, source: transcriptDir(ident), folder })], { timeout: 600000 })
+      .catch((e) => ({ code: -1, stderr: String(e.message ?? e) }));
+    if (r.code !== 0) {
+      throw new Error(`could not restore its conversation: ${(r.stderr || r.stdout || "").trim()}. To start a new conversation, delete ~/.config/herdr-app/${TRANSCRIPTS_DIR}/${ident}.`);
+    }
+    const session = sessionFrom(r.stdout);
+    if (session) report.log(`${ident} resumes its backed-up conversation.`);
+    return session;
+  }
+
+  // A closed issue's conversations are not needed again.
+  async dropTranscripts(ident) {
+    await exec("rm", ["-rf", transcriptDir(ident)]).catch(() => null);
   }
 
   // Terminating the instance deletes its disk, so its checkouts must hold nothing that would be lost.
@@ -695,9 +823,67 @@ export default class LinearProjects extends View {
   async awsLoggedIn() {
     if (Date.now() - this.awsCheckedAt < AWS_CHECK_MS) return true;
     const r = await exec("aws", ["sts", "get-caller-identity", "--profile", AWS_PROFILE], { timeout: 30000 }).catch(() => null);
-    if (r?.code !== 0) return false;
+    if (r?.code !== 0) { this.awsExpired = true; return false; }
     this.awsCheckedAt = Date.now();
+    if (this.awsExpired) { this.awsExpired = false; this.notes.delete("aws-login"); }
     return true;
+  }
+
+  // Herdr reaches cloud machines through your AWS login, so when it expires, they all become
+  // unreachable. Then the panel asks you to log in. A machine can also be unreachable for another
+  // reason, so this checks the login again at most once a minute.
+  async watchAwsLogin() {
+    const unreachable = this.cloudMachines.some((m) => m.state === "unreachable");
+    if ((!unreachable && !this.awsExpired) || this.awsLoggingIn || Date.now() - this.awsWatchedAt < AWS_RECHECK_MS) return;
+    this.awsWatchedAt = Date.now();
+    this.awsCheckedAt = 0;
+    if (await this.awsLoggedIn()) return;
+    this.noteOnce("aws-login", "Log in to AWS for your cloud agents", "Your AWS login expired, so Herdr cannot reach your cloud agents. Press Log in to AWS in the Linear Queues panel.");
+  }
+
+  // `pco aws-login` opens your browser and waits until you approve the login there. Herdr then
+  // connects to the cloud machines again by itself.
+  logInToAws(cx) {
+    if (this.awsLoggingIn) return;
+    this.awsLoggingIn = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("pco", ["aws-login", "--profile", AWS_PROFILE], { timeout: 300000 }).catch((e) => ({ code: -1, stderr: String(e.message ?? e) }));
+        this.awsCheckedAt = 0; this.awsWatchedAt = Date.now();
+        if (r.code === 0 && await this.awsLoggedIn()) {
+          notify({ title: "Logged in to AWS", body: "Herdr connects to your cloud agents again in a few seconds." });
+          await this.reconnectCloudMachines();
+        } else notify({ title: "The AWS login did not finish", body: `${(r.stderr || r.stdout || "").trim()}\nRun: pco aws-login --profile ${AWS_PROFILE}`.trim(), level: "error" });
+      } finally {
+        this.awsLoggingIn = false;
+        await this.loadCloudMachines();
+        cx.notify();
+      }
+    });
+  }
+
+  // hc tries an unreachable machine again on its own schedule. A command on the machine makes it try
+  // now, so the agents come back soon after the login.
+  async reconnectCloudMachines() {
+    await this.loadCloudMachines();
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const unreachable = this.cloudMachines.filter((m) => m.state === "unreachable");
+      if (!unreachable.length) return;
+      await Promise.all(unreachable.map((m) => hc(["exec", "--on", m.name, "--", "true"]).catch(() => null)));
+      await sleep(5);
+      await this.loadCloudMachines();
+    }
+  }
+
+  awsBanner(t) {
+    if (!this.awsExpired) return null;
+    const text = this.awsLoggingIn
+      ? "Approve the AWS login in your browser."
+      : "Your AWS login expired. Herdr cannot reach your cloud agents, and polls do not start or end cloud agents until you log in.";
+    return h_flex().flex_none().gap(8).items_center().px(10).py(7).border_b(1).border_color(t.border).bg(t.raised)
+      .child(div().flex_1().min_w(0).whitespace_normal().text_size(12).text_color(this.awsLoggingIn ? t.accent : t.ansi1).child(text))
+      .when(!this.awsLoggingIn, (e) => e.child(this.button("aws-login", "Log in to AWS", (cx) => this.logInToAws(cx), t, { accent: true })));
   }
 
   // A moved issue's own choice, else the queue's, else the default.
@@ -723,10 +909,13 @@ export default class LinearProjects extends View {
       const folder = issue.branchName ? await ensureWorktree(repoPath(repo), issue.branchName) : repoPath(repo);
       const prompts = config.prompts, argv = parseCommand(prompts.command);
       if (prompts.skill) await readSkill(prompts.skill);
+      step("restoring its conversation, if it has a backup");
+      const session = await this.restoreTranscript(ident, argv, { folder }, report);
       step("reading the issue and its comments");
       const full = parseIssue((await gql(this.apiKey, ISSUE_QUERY, { id: ident })).issue);
+      const task = startTask(full, prompts, { from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
       step("opening its space");
-      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, folder, argv, task: startTask(full, prompts, { from }), focus: false });
+      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, folder, argv: session ? resumeArgv(argv, session) : argv, task, focus: false });
     } finally { this.starting.delete(ident); }
   }
 
@@ -760,6 +949,12 @@ export default class LinearProjects extends View {
       await this.refuseLocalWork(ident, repo, issue.branchName);
       step("checking your AWS login");
       if (!(await this.awsLoggedIn())) throw new Error(AWS_EXPIRED);
+      if (machines().find((m) => m.name === machine)?.layout === "unavailable") {
+        step(`checking whether the instance of ${machine}, which Herdr cannot reach, still exists`);
+        if (!(await this.instanceGone(machine))) throw new Error(`Herdr cannot reach ${machine}, and its instance still exists. Check it with cloud-agent list, or end it with cloud-agent hc delete -s ${machine}.`);
+        report.log(`The instance of ${machine} no longer exists, so the machine goes and a new instance starts.`);
+        await this.forgetMachine(machine);
+      }
       if (machines().some((m) => m.name === machine)) report.log(`${ident} already has the machine ${machine}, so no new instance.`);
       else {
         step("launching a cloud instance. This often takes a few minutes.");
@@ -774,10 +969,13 @@ export default class LinearProjects extends View {
       const setup = await exec("bash", ["-lc", script], { on: machine, timeout: 300000 });
       if (setup.code !== 0) throw new Error(`setup on ${machine} failed: ${(setup.stderr || setup.stdout).trim()}`);
       const folder = folderFrom(setup.stdout);
+      step("restoring its conversation on the instance, if it has a backup");
+      const session = await this.restoreTranscript(ident, argv, { machine, folder }, report);
       step("reading the issue and its comments");
       const full = parseIssue((await gql(this.apiKey, ISSUE_QUERY, { id: ident })).issue);
+      const task = startTask(full, prompts, { cloud: true, from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
       step("opening its space");
-      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, machine, folder, argv, task: startTask(full, prompts, { cloud: true, from }), focus: false });
+      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, machine, folder, argv: session ? resumeArgv(argv, session) : argv, task, focus: false });
     } finally { this.starting.delete(ident); }
   }
 
@@ -864,6 +1062,8 @@ export default class LinearProjects extends View {
         if (risk) throw new Error(`it has ${risk}. Ask its agent to push, or discard the work, then move it again.`);
         const keepInstance = fromHost === "cloud" && to.host === "cloud" && !gone;
         if (fromHost === "cloud" && !keepInstance && !gone && !(await this.awsLoggedIn())) throw new Error(AWS_EXPIRED);
+        // The new agent resumes this conversation. An instance that is gone left the last poll's backup.
+        if (!gone) { stage("Backing up its conversation"); await this.backUpTranscript(ident, space); }
         setIssueOverride(ident, to);
         stage("Closing its space");
         if (fromHost === "local") await this.cleanUpIssueSpace(space, ident, issue.branchName);
@@ -924,11 +1124,70 @@ export default class LinearProjects extends View {
               .child(Input.new(this.repoFilter).h_full().text_size(12)))
             .children(repos.slice(0, 12).map((r) => menuRow(`move-to-${ident}-${r}`, r, (cx) => this.moveIssue(queue.id, s, { repo: r, host: this.moveRepoFor.host }, cx)))))
           .child(div().px(8).pt(4).whitespace_normal().text_size(11).text_color(t.dim)
-            .child("The work must be pushed. A fresh agent starts from the pushed branch, and its first message says where the work was."))));
+            .child("The work must be pushed. A new agent starts from the pushed branch and resumes this agent's conversation. Its next message says where the work was."))));
     };
     return this.settingsGroup("running", `Running · ${running.length}`, t, v_flex().gap(2)
       .when(!running.length, (e) => e.child(div().text_color(t.dim).child("No agent runs for this queue now.")))
       .children(running.map(row)));
+  }
+
+  // A lost cloud agent's issue starts again on a cloud instance named after it, and resumes the
+  // conversation that the polls backed up. A machine that Herdr still reaches is used again; one whose
+  // instance is gone is removed first. Nothing on a gone instance can be checked or recovered.
+  restartLost(queueId, entry, cx) {
+    const { ident, name } = entry;
+    if (this.moving.has(ident)) return;
+    let ui = cx;
+    const stage = (text) => { this.moving.set(ident, text); ui.notify(); };
+    const report = { step: (text) => stage(text.replace(`Starting ${ident}: `, "")), log() {} };
+    stage("Reading the issue");
+    cx.spawn(async (cx) => {
+      ui = cx;
+      try {
+        this.apiKey ??= await loadApiKey();
+        const node = (await gql(this.apiKey, ISSUE_QUERY, { id: ident })).issue;
+        if (!node?.branchName) throw new Error("the issue has no branch name in Linear");
+        const issue = parseIssue(node);
+        const origin = (await this.transcriptOrigin(ident)) ?? { host: "cloud", repo: this.repoFor(queueId, ident) };
+        let gone = false;
+        if (machines().find((m) => m.name === name)?.layout === "ready") {
+          stage("Backing up its conversation");
+          await this.backUpTranscript(ident, { machine: name });
+        } else {
+          stage("Checking whether its instance still exists");
+          gone = await this.instanceGone(name);
+          if (!gone) throw new Error(`Herdr cannot reach ${name}, and its instance still exists. If your AWS login expired, press Log in to AWS at the top of the panel. Else end the instance with cloud-agent hc delete -s ${name}.`);
+          stage("Removing its machine, whose instance is gone");
+          for (const s of spaces().filter((s) => s.machine === name)) { run("space.close", { id: s.id, confirmed: true }); forgetSpaceColor(s.id); }
+          await this.forgetMachine(name);
+          this.goneMachines.delete(name);
+        }
+        setIssueOverride(ident, { host: "cloud", repo: origin.repo ?? this.repoFor(queueId, ident) });
+        await this.startIssue(issue, queueId, report, { from: fromText({ ...origin, host: "cloud" }, { gone }) });
+        await this.claimOnStart(issue);
+        notify({ title: `Restarted ${ident}`, body: "It runs on a new cloud agent." });
+      } catch (e) {
+        notify({ title: `Could not restart ${ident}`, body: String(e.message ?? e), level: "error" });
+      } finally { this.moving.delete(ident); await this.loadCloudMachines(); cx.notify(); }
+    });
+  }
+
+  lostBox(queue, t) {
+    const lost = this.lostAgents(queue.id);
+    if (!lost.length) return null;
+    const row = (m) => {
+      const stage = this.moving.get(m.ident);
+      return h_flex().id(`lost-${m.ident}`).gap(8).items_center().px(8).py(5).rounded(6)
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().truncate().text_size(12).text_color(t.foreground).child(m.ident))
+          .child(div().whitespace_normal().text_color(stage ? t.accent : t.dim)
+            .child(stage ? `Restarting: ${stage}` : m.gone ? "Its instance ended. Restart closes its space." : m.state === "unreachable" ? "Herdr cannot reach its instance" : "Its instance runs, with no space")))
+        .when(!stage, (e) => e.child(this.button(`restart-${m.ident}`, "Restart", (cx) => this.restartLost(queue.id, m, cx), t)));
+    };
+    return this.settingsGroup("lost", `Lost · ${lost.length}`, t, v_flex().gap(2)
+      .child(div().px(8).whitespace_normal().text_color(t.dim)
+        .child("Cloud agents whose space or instance is gone while their issue is open. Restart starts a new agent from the pushed branch, on a cloud instance named after the issue, and resumes the conversation from the last backup."))
+      .children(lost.map(row)));
   }
 
   // A started issue becomes yours and in progress. This runs after the space opens, so a failed start
@@ -1196,6 +1455,7 @@ export default class LinearProjects extends View {
         .child(this.queueSettings(queue, t, cx))
         .child(v_flex().flex_none().px(10).py(7).gap(6).text_size(11)
           .child(this.runningBox(queue, t))
+          .children([this.lostBox(queue, t)].filter(Boolean))
           .child(this.conditionsEditor(queue, t, cx))
           .child(this.matchesList(queue, t, cx))));
   }
@@ -1237,6 +1497,12 @@ export default class LinearProjects extends View {
       const nodes = await allPages(this.apiKey, LABELS_QUERY, { filter }, (d) => d.issueLabels);
       return nodes.filter((l) => !l.isGroup)
         .map((l) => ({ value: l.id, label: l.parent ? `${l.parent.name} › ${l.name}` : l.name, hint: l.team?.key ?? "Workspace", color: l.color }))
+        .sort(byLabel);
+    }
+    if (key === "projectLabel") {
+      const nodes = await allPages(this.apiKey, PROJECT_LABELS_QUERY, {}, (d) => d.projectLabels);
+      return nodes.filter((l) => !l.isGroup)
+        .map((l) => ({ value: l.id, label: l.parent ? `${l.parent.name} › ${l.name}` : l.name, color: l.color }))
         .sort(byLabel);
     }
     if (key === "assignee") {
@@ -1604,6 +1870,7 @@ export default class LinearProjects extends View {
     this.localNoteInput.set_value(p.localNote);
     this.cloudNoteInput.set_value(p.cloudNote);
     this.handoffNoteInput.set_value(p.handoffNote);
+    this.resumeNoteInput.set_value(p.resumeNote);
     this.form = { comments: p.comments };
     this.skillEdit = null; this.preview = null;
   }
@@ -1620,12 +1887,12 @@ export default class LinearProjects extends View {
   // The first-message fields as prompt settings, saved or not, for the preview and the save.
   formPrompts() {
     return parsePrompts({ ...promptsToConfig(config.prompts), comments: this.form?.comments ?? config.prompts.comments,
-      firstMessage: { template: this.templateInput.value(), localNote: this.localNoteInput.value(), cloudNote: this.cloudNoteInput.value(), handoffNote: this.handoffNoteInput.value() } });
+      firstMessage: { template: this.templateInput.value(), localNote: this.localNoteInput.value(), cloudNote: this.cloudNoteInput.value(), handoffNote: this.handoffNoteInput.value(), resumeNote: this.resumeNoteInput.value() } });
   }
 
   firstMessageChanged() {
     const now = this.formPrompts(), saved = config.prompts;
-    return ["template", "localNote", "cloudNote", "handoffNote", "comments"].some((k) => now[k] !== saved[k]);
+    return ["template", "localNote", "cloudNote", "handoffNote", "resumeNote", "comments"].some((k) => now[k] !== saved[k]);
   }
 
   saveFirstMessage(cx) {
@@ -1638,6 +1905,7 @@ export default class LinearProjects extends View {
     this.localNoteInput.set_value(DEFAULT_PROMPTS.localNote);
     this.cloudNoteInput.set_value(DEFAULT_PROMPTS.cloudNote);
     this.handoffNoteInput.set_value(DEFAULT_PROMPTS.handoffNote);
+    this.resumeNoteInput.set_value(DEFAULT_PROMPTS.resumeNote);
     this.form = { comments: DEFAULT_PROMPTS.comments };
     cx.notify();
   }
@@ -1757,6 +2025,7 @@ export default class LinearProjects extends View {
           .child(this.textField("local-note", "{{location}} on this computer", this.localNoteInput, t, { area: true }))
           .child(this.textField("cloud-note", "{{location}} on a cloud instance", this.cloudNoteInput, t, { area: true }))
           .child(this.textField("handoff-note", "{{handoff}} after a move. {{from}} says where the work was.", this.handoffNoteInput, t, { area: true }))
+          .child(this.textField("resume-note", "Instead of the first message, when the agent resumes a backed-up conversation. {{from}} says where it ran; {{location}} is the local or cloud note.", this.resumeNoteInput, t, { area: true }))
           .child(this.stepper("comments", "Newest comments in {{issue}}", String(comments),
             (dir, cx) => { this.form = { comments: Math.min(MAX_COMMENTS, Math.max(0, comments + dir)) }; cx.notify(); }, t))
           .child(h_flex().flex_wrap().gap(6)
@@ -1779,7 +2048,10 @@ export default class LinearProjects extends View {
   render(cx) {
     const t = theme();
     const page = this.view.kind === "settings" ? this.settingsPage(t, cx) : this.view.kind === "queue" ? this.queuePage(t, cx) : this.view.kind === "new" ? this.newQueuePage(t) : this.view.kind === "new-project" ? this.projectPickPage(t, cx) : this.queuesPage(t);
+    const banner = this.awsBanner(t);
     return v_flex().id("linear-queues").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background)
-      .border_1().border_color(t.border).text_color(t.foreground).text_size(13).child(page);
+      .border_1().border_color(t.border).text_color(t.foreground).text_size(13)
+      .when(Boolean(banner), (e) => e.child(banner))
+      .child(div().flex_1().min_h(0).child(page));
   }
 }

@@ -58,3 +58,17 @@ test("a command line splits into words, with quotes", () => {
   assert.throws(() => parseCommand("   "), /empty/);
   assert.throws(() => parseCommand(`claude "open`), /open " quote/);
 });
+
+test("a resumed agent gets only the resume note, with where it ran and where it runs now", () => {
+  const task = startTask(issue, DEFAULT_PROMPTS, { cloud: true, from: "a cloud instance that no longer exists, in calendar", resumed: true });
+  assert.match(task, /^This conversation continues in a new session\. The earlier session ran on a cloud instance that no longer exists, in calendar\./);
+  assert.ok(task.includes(DEFAULT_PROMPTS.cloudNote));
+  assert.ok(!task.includes("/start-issue"));
+  assert.ok(!task.includes("# CAL-1: Fix"));
+});
+
+test("parsePrompts keeps a resume note from the file and fills a missing one", () => {
+  assert.equal(parsePrompts({ firstMessage: { resumeNote: "Go on." } }).resumeNote, "Go on.");
+  assert.equal(parsePrompts({}).resumeNote, DEFAULT_PROMPTS.resumeNote);
+  assert.equal(promptsToConfig(parsePrompts({})).firstMessage.resumeNote, DEFAULT_PROMPTS.resumeNote);
+});

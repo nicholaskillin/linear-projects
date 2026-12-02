@@ -62,6 +62,12 @@ export const LABELS_QUERY = `query($filter: IssueLabelFilter, $after: String) {
     nodes { id name color isGroup team { key } parent { name } }
   }
 }`;
+export const PROJECT_LABELS_QUERY = `query($after: String) {
+  projectLabels(first: ${PAGE_SIZE}, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { id name color isGroup parent { name } }
+  }
+}`;
 export const USERS_QUERY = `query($after: String) {
   users(first: ${PAGE_SIZE}, after: $after, filter: { active: { eq: true } }) {
     pageInfo { hasNextPage endCursor }
