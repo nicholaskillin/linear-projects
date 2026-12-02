@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.0 (2026-12-02)
+
+### Queues
+
+- **Project label condition.** "Find issues where" has a new Project label condition. It finds issues whose project has one of the labels you pick, for example "Project › Core". It can also have the value "No project": "Project label is No project, Project › Core" finds issues with no project, or in a Core project. "Is not" finds issues whose project has none of the labels.
+
+### Cloud agents
+
+- **Conversation backups.** An instance keeps the agent's conversation only on its own disk. Each poll now copies the new part of each cloud agent's conversation to `~/.config/herdr-app/linear-queues-transcripts/<issue ID>/`. A move also backs up the conversation first, on either host. When the issue closes, the poll deletes its backups.
+- **Resume.** When an issue with a backup starts again, after a poll, a move or a Restart, the new agent runs `claude --resume` on the backup. Its next message is the new resume note, which you can edit in Settings. With an agent command other than `claude`, the agent starts a new conversation.
+- **Lost agents.** A queue's page lists under "Lost" each cloud agent whose space or instance is gone while its issue is open. Restart starts a new agent on an instance named after the issue, and resumes the conversation. If AWS no longer has the old instance, Restart first closes its space and removes its machine. When an instance ends while its space stays open, the mod also shows a notification.
+- **AWS login.** When your AWS login expires, Herdr cannot reach your cloud machines. The mod then shows a notification and a "Log in to AWS" banner at the top of the panel. The button runs `pco aws-login --profile planningcenter-cloud-agents`. After you approve the login in your browser, the mod tells Herdr to connect to each unreachable machine again. While the login is expired, polls do not start or end cloud agents.
+
+### Fixes
+
+- **Closed issue with a gone instance.** When a cloud issue closes and AWS no longer has its instance, the poll closes its space and removes its machine. Before, the poll kept the space and logged an error at each poll, because it could not check the instance for work that is not pushed.
+- **A lone "is not" condition with several kinds of value.** A queue whose only condition was, for example, "Project is not No project, P1" saved a filter that the panel read back incorrectly. The panel now reads it back as one condition.
+
 ## 2.0.1 (2026-11-25)
 
 ### Fixes
