@@ -1,3 +1,5 @@
 linear.json
 linear-projects.json
 .DS_Store
+mod/gpui-kit.d.ts
+mod/jsconfig.json
