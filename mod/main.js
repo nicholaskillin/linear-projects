@@ -1000,8 +1000,13 @@ export default class LinearProjects extends View {
   // it, so it moves forward; one with commits that origin does not have stops the move.
   async syncLocalBranch(repo, branch) {
     const main = repoPath(repo);
-    const fetched = await exec("git", ["-C", main, "fetch", "-q", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], { timeout: 120000 }).catch(() => null);
-    if (fetched?.code !== 0) return; // origin has no such branch: the worktree starts a new one
+    // A failed fetch also means that origin was not reached; then the worktree would start from main
+    // and leave the pushed work behind. ls-remote exits 2 only when origin answered without the branch.
+    const listed = await exec("git", ["-C", main, "ls-remote", "--exit-code", "--heads", "origin", branch], { timeout: 120000 })
+      .catch((e) => ({ code: -1, stderr: String(e.message ?? e) }));
+    if (listed.code === 2) return; // the worktree starts a new branch
+    if (listed.code !== 0) throw new Error(`could not reach origin of ${repo} to read ${branch}: ${(listed.stderr || listed.stdout || "").trim()}`);
+    await git(main, ["fetch", "-q", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`], 120000);
     const local = await exec("git", ["-C", main, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).catch(() => null);
     if (local?.code !== 0) return void await git(main, ["branch", "--track", branch, `origin/${branch}`]);
     const behind = await exec("git", ["-C", main, "merge-base", "--is-ancestor", branch, `origin/${branch}`]);
