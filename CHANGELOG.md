@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.2 (2026-12-08)
+
+### Fixes
+
+- **A cloud start just after the instance starts.** For a short time after a new instance starts, its git proxy can refuse `git fetch` with a 403 error. The setup then failed with "unable to access 'https://github.com/…': The requested URL returned error: 403", and the issue waited for the next poll. The setup now tries each fetch again, up to 12 times, 10 seconds apart.
+
 ## 2.1.1 (2026-12-08)
 
 ### Fixes
