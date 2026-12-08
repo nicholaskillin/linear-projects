@@ -23,6 +23,7 @@ export function isCloudSpace(space) {
 
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const SKILL_END = "LINEAR_PROJECTS_SKILL_END";
+const FETCH_TRIES = 12, FETCH_WAIT_S = 10;
 
 // Prints the folder the agent works in (see folderFrom): the repo's main checkout, on the issue's branch.
 // An instance holds one issue, so it needs no worktree, and the image already set up the main checkout.
@@ -40,13 +41,15 @@ export function setupScript({ codeDir, repo, branch, skillName = "", skill = "",
     `path="$HOME/${codeDir}/"${shq(repo)}`,
     `cd "$path"`,
     `branch=${shq(branch)}`,
+    // Just after an instance starts, its git proxy can refuse a fetch with a 403 for a minute or more.
+    `fetch_origin() { for _ in $(seq ${FETCH_TRIES}); do git fetch -q origin "$@" && return 0; sleep ${FETCH_WAIT_S}; done; git fetch -q origin "$@"; }`,
     `if [ "$(git branch --show-current)" != "$branch" ]; then`,
     `  if [ -n "$(git status --porcelain)" ]; then echo "$path has uncommitted changes, so the branch cannot be checked out" >&2; exit 1; fi`,
-    "  git fetch -q origin",
+    "  fetch_origin",
     `  if git show-ref --verify --quiet "refs/heads/$branch"; then`,
     `    git checkout -q "$branch" >/dev/null`,
     `  elif git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then`,
-    `    git fetch -q origin "+refs/heads/$branch:refs/remotes/origin/$branch"`,
+    `    fetch_origin "+refs/heads/$branch:refs/remotes/origin/$branch"`,
     `    git checkout -q -b "$branch" --track "origin/$branch" >/dev/null`,
     "  else",
     `    git checkout -q --no-track -b "$branch" origin/HEAD >/dev/null`,
