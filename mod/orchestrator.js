@@ -77,3 +77,18 @@ export function repoOfFolder(folder) {
   const parts = folder.replace(/\/+$/, "").split("/"), i = parts.indexOf("worktrees");
   return i > 0 && parts[i - 1] === ".herdr" && parts[i + 1] ? parts[i + 1] : parts.at(-1) || null;
 }
+
+// direnv loads .envrc from a prompt hook, and an agent's shell runs its command before any prompt, so
+// the agent would start without devbox's tools. This runs in the agent's own shell, where direnv is on
+// the PATH. direnv exec refuses an .envrc that is not allowed, so a blocked one starts the agent without it.
+const DIRENV_LAUNCH = [
+  'allow=$1; shift',
+  'if command -v direnv >/dev/null 2>&1 && [ -f .envrc ]; then',
+  '  [ "$allow" = 1 ] && direnv allow .',
+  '  direnv exec . true >/dev/null 2>&1 && exec direnv exec . "$@"',
+  "fi",
+  'exec "$@"',
+].join("\n");
+
+export const direnvLaunchArgv = (argv, { allow = false } = {}) =>
+  ["sh", "-c", DIRENV_LAUNCH, "sh", allow ? "1" : "0", ...argv];

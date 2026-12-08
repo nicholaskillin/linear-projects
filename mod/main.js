@@ -16,7 +16,7 @@ import {
 } from "./queues.js";
 import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRIORITIES, toConditions, toFilter, toggleValue, projectMatches } from "./conditions.js";
 import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToConfig, parseCommand, startTask } from "./prompts.js";
-import { issueTabs, readyIssues, pickupOrder, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, colorFor } from "./orchestrator.js";
+import { issueTabs, readyIssues, pickupOrder, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
 import { openUrl } from "./open.js";
 import { HOSTS, AWS_PROFILE, parseHost, machineName, isCloudSpace, setupScript, folderFrom, workCheckScript, instanceWorkCheckScript, workAtRisk } from "./cloud.js";
 import { TRANSCRIPTS_DIR, projectDirName, backupScript, restoreScript, sessionFrom, canResume, resumeArgv } from "./transcripts.js";
@@ -195,11 +195,11 @@ async function git(cwd, args, timeout = 30000) {
 }
 
 // Reuses a worktree that is already on the branch. Else adds one from the local branch, or a new branch
-// from origin/HEAD.
+// from origin/HEAD. `created` says whether this call added it.
 async function ensureWorktree(folder, branch) {
   const worktrees = parseWorktrees(await git(folder, ["worktree", "list", "--porcelain"]));
   const existing = worktrees.find((w) => w.branch === branch);
-  if (existing) return existing.path;
+  if (existing) return { path: existing.path, created: false };
   const main = worktrees[0].path;
   const path = `${home()}/.herdr/worktrees/${main.split("/").pop()}/${worktreeSlug(branch)}`;
   const local = await exec("git", ["-C", main, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
@@ -208,7 +208,7 @@ async function ensureWorktree(folder, branch) {
     await git(main, ["fetch", "origin"], 120000);
     await git(main, ["worktree", "add", "-b", branch, path, "origin/HEAD"], 120000);
   }
-  return path;
+  return { path, created: true };
 }
 
 async function allPages(apiKey, query, variables, connectionOf) {
@@ -906,7 +906,8 @@ export default class LinearProjects extends View {
       if (!repo) throw new Error("pick a repo for the queue first (Repo)");
       step(`making its worktree in ${repo}`);
       if (from && issue.branchName) await this.syncLocalBranch(repo, issue.branchName);
-      const folder = issue.branchName ? await ensureWorktree(repoPath(repo), issue.branchName) : repoPath(repo);
+      const worktree = issue.branchName ? await ensureWorktree(repoPath(repo), issue.branchName) : { path: repoPath(repo), created: false };
+      const folder = worktree.path;
       const prompts = config.prompts, argv = parseCommand(prompts.command);
       if (prompts.skill) await readSkill(prompts.skill);
       step("restoring its conversation, if it has a backup");
@@ -915,7 +916,8 @@ export default class LinearProjects extends View {
       const full = parseIssue((await gql(this.apiKey, ISSUE_QUERY, { id: ident })).issue);
       const task = startTask(full, prompts, { from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
       step("opening its space");
-      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, folder, argv: session ? resumeArgv(argv, session) : argv, task, focus: false });
+      const launch = direnvLaunchArgv(session ? resumeArgv(argv, session) : argv, { allow: worktree.created });
+      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, folder, argv: launch, task, focus: false });
     } finally { this.starting.delete(ident); }
   }
 

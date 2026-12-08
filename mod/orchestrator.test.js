@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readyIssues, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, issueTabs, colorFor, SPACE_COLORS } from "./orchestrator.js";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readyIssues, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, issueTabs, colorFor, SPACE_COLORS, direnvLaunchArgv } from "./orchestrator.js";
 
 const ME = "me";
 const issue = (identifier, fields = {}) => ({
@@ -87,4 +91,42 @@ test("the repo of an issue space's folder", () => {
   assert.equal(repoOfFolder("/home/ec2-user/Code/ChurchCenterApp"), "ChurchCenterApp");
   assert.equal(repoOfFolder("/home/ec2-user/Code/calendar/"), "calendar");
   assert.equal(repoOfFolder(null), null);
+});
+
+
+// A fake direnv that logs each call; `exec . true` is the allowed check, and FAKE_BLOCKED fails it.
+function launchIn({ envrc = true, direnv = true, blocked = false, allow = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "direnv-launch-")), bin = join(dir, "bin"), log = join(dir, "log");
+  mkdirSync(bin);
+  if (envrc) writeFileSync(join(dir, ".envrc"), "");
+  if (direnv) {
+    writeFileSync(join(bin, "direnv"), [
+      "#!/bin/sh",
+      `echo "$*" >> ${JSON.stringify(log)}`,
+      'if [ "$1" = exec ] && [ "$3" = true ]; then [ -z "$FAKE_BLOCKED" ]; exit; fi',
+      'if [ "$1" = exec ]; then shift 2; LOADED=yes exec "$@"; fi',
+    ].join("\n"));
+    chmodSync(join(bin, "direnv"), 0o755);
+  }
+  const [cmd, ...args] = direnvLaunchArgv(["sh", "-c", 'echo "agent LOADED=${LOADED:-no}"'], { allow });
+  const out = execFileSync(cmd, args, { cwd: dir, encoding: "utf8", env: { PATH: `${bin}:/usr/bin:/bin`, ...(blocked ? { FAKE_BLOCKED: "1" } : {}) } });
+  return { out: out.trim(), calls: existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [] };
+}
+
+test("an agent in a folder with an allowed .envrc starts inside direnv exec", () => {
+  assert.equal(launchIn().out, "agent LOADED=yes");
+});
+
+test("an agent starts without direnv when the .envrc is blocked, so the agent still runs", () => {
+  assert.equal(launchIn({ blocked: true }).out, "agent LOADED=no");
+});
+
+test("an agent starts without direnv when the folder has no .envrc or direnv is not installed", () => {
+  assert.deepEqual(launchIn({ envrc: false }), { out: "agent LOADED=no", calls: [] });
+  assert.equal(launchIn({ direnv: false }).out, "agent LOADED=no");
+});
+
+test("a new worktree's .envrc is allowed before the agent starts", () => {
+  assert.equal(launchIn({ allow: true }).calls[0], "allow .");
+  assert.ok(!launchIn().calls.includes("allow ."));
 });
