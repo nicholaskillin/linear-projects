@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.1 (2026-12-08)
+
+### Fixes
+
+- **Local agents get devbox's tools.** direnv loads a folder's `.envrc` from a prompt hook, and an agent's shell runs its command before any prompt. So a local agent started without the tools that devbox puts on the PATH: `node` was missing, or was a global one of the wrong version. The mod now starts a local agent with `direnv exec .` when the folder's `.envrc` is allowed. When the mod makes a new worktree, it runs `direnv allow` on it first. Without direnv, or with a blocked `.envrc`, the agent starts as before.
+- **A move when origin cannot be reached.** A move read every failed `git fetch` as "origin has no such branch". So a network failure started the new local agent from `main`, without its pushed work. The move now stops with an error when origin cannot be reached. Its notification says how to start the issue again.
+
 ## 2.1.0 (2026-12-02)
 
 ### Queues
