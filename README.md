@@ -56,6 +56,7 @@ Herdr reaches each instance through your AWS login, so when the login expires, a
 ## Notes
 
 - Polls run only while Herdr is open.
+- The mod writes each notification, poll report line, and move or Restart step to `~/.config/herdr-app/linear-queues.log`. The file keeps the last 5,000 lines. The "Log" button at the bottom of the panel opens it.
 - Cleanup runs `git worktree remove --force`, so changes that are not committed in a finished issue's worktree are lost.
 - The `/start-issue` skill reads the acceptance criteria, makes the change, runs the tests and reports. It does not commit, push or change Linear. You can also run it by hand.
 - Tests: `node --test mod/*.test.js`.

@@ -3,7 +3,7 @@
 // The panel changes page only when you click: it does not follow the active space or tab.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, Scrollbar } from "gpui-base";
-import { spaces, panes, agents, machines, run, exec, hc, home, appHome, readTextFile, writeTextFile, shared, setShared, theme, nextCommand, notify } from "herdr";
+import { spaces, panes, agents, machines, run, exec, hc, home, appHome, readTextFile, writeTextFile, shared, setShared, theme, nextCommand, notify as showNotification, window } from "herdr";
 import { loadApiKey, gql } from "./api.js";
 import {
   VIEWER_QUERY, TEAM_PROJECTS_QUERY, LABELS_QUERY, PROJECT_LABELS_QUERY, USERS_QUERY, MILESTONES_QUERY, UPDATE_ISSUE, QUEUE_ISSUES_QUERY, ISSUE_QUERY, ISSUE_STATE_QUERY, BRANCH_ISSUE_QUERY, TEAM_STATES_QUERY, MAX_PAGES,
@@ -26,6 +26,30 @@ const OLD_LINKS_KEY = "linear-projects.links"; // { "<space id>": "<project id>"
 
 const OLD_SETTINGS_KEY = "linear-projects.settings"; // before queues: { "<project id>": { maxAgents, pollMinutes, paused, repo, host } }
 const POLL_CHECK_MS = 15000;
+
+// A notification goes away, and the poll log lasts only until the mod reloads. This file keeps both,
+// with the steps of each move and Restart, so a failure can be read later. Appends run one at a time.
+const LOG_FILE = "linear-queues.log";
+const LOG_KEEP_LINES = 5000;
+const logPath = () => `${appHome()}/${LOG_FILE}`;
+let logQueue = Promise.resolve();
+function logEvent(level, text) {
+  const line = `${new Date().toISOString()} ${level.padEnd(5)} ${String(text).trim().replace(/\s*\n\s*/g, " | ")}`;
+  logQueue = logQueue.then(() => exec("sh", ["-c", 'printf "%s\\n" "$1" >> "$2"', "sh", line, logPath()])).catch(() => {});
+}
+function trimLog() {
+  const script = 'f=$1; [ -f "$f" ] || exit 0; [ "$(wc -l < "$f")" -gt "$2" ] || exit 0; tail -n "$2" "$f" > "$f.tmp" && mv "$f.tmp" "$f"';
+  logQueue = logQueue.then(() => exec("sh", ["-c", script, "sh", logPath(), String(LOG_KEEP_LINES)])).catch(() => {});
+}
+function openLog() {
+  exec("sh", ["-c", 'touch "$1"', "sh", logPath()])
+    .then(() => (window()?.platform === "macos" ? exec("open", ["-t", logPath()]) : exec("xdg-open", [logPath()])))
+    .catch(() => {});
+}
+function notify(n) {
+  logEvent(n.level === "error" ? "error" : "note", n.body ? `${n.title}: ${n.body}` : n.title);
+  showNotification(n.level === "error" ? { ...n, body: `${n.body ?? ""}\nDetails: ~/.config/herdr-app/${LOG_FILE}`.trim() } : n);
+}
 const SWEEP_MS = 30 * 60 * 1000;
 
 // Optional ~/.config/herdr-app/linear-queues-settings.json: { "codeDir": "Code", "defaultRepo": "calendar", "agentHost": "local" },
@@ -249,6 +273,8 @@ export default class LinearProjects extends View {
     cx.spawn(async (cx) => {
       const text = await readTextFile(`${appHome()}/mods/linear-queues/VERSION`).catch(() => null);
       this.version = text?.trim() || null;
+      trimLog();
+      logEvent("note", `Linear Queues ${this.version ?? "(no version)"} loaded`);
       cx.notify();
     });
     cx.spawn(async (cx) => {
@@ -480,7 +506,10 @@ export default class LinearProjects extends View {
     cx.spawn(async (cx) => {
       const report = {
         step: (text) => { clock.step = text; clock.stepAt = Date.now(); cx.notify(); },
-        log: (text, level = "info") => { clock.log.push({ at: Date.now(), text, level }); cx.notify(); },
+        log: (text, level = "info") => {
+          clock.log.push({ at: Date.now(), text, level }); cx.notify();
+          logEvent(level === "error" ? "error" : "poll", `${this.queueById(queueId)?.name ?? queueId}: ${text}`);
+        },
       };
       try { clock.result = await this.runPoll(queueId, report); }
       catch (e) {
@@ -917,7 +946,9 @@ export default class LinearProjects extends View {
       const task = startTask(full, prompts, { from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
       step("opening its space");
       const launch = direnvLaunchArgv(session ? resumeArgv(argv, session) : argv, { allow: worktree.created });
-      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, folder, argv: launch, task, focus: false });
+      // Without a machine, a space.new from a click (a move) opens on the focused space's machine,
+      // which can be a cloud instance. "" is always this computer.
+      await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, machine: "", folder, argv: launch, task, focus: false });
     } finally { this.starting.delete(ident); }
   }
 
@@ -926,6 +957,7 @@ export default class LinearProjects extends View {
   // keeps the issue in Todo, so the next poll tries again.
   async openIssueSpace(ident, queueId, args) {
     setIssueQueue(ident, queueId);
+    logEvent("step", `${ident}: opening its space on ${args.machine || "this computer"} in ${args.folder}, with ${JSON.stringify(args.argv)}`);
     run("space.new", args);
     for (let i = 0; i < 40; i++) {
       if (spaces().some((s) => s.tabs.some((t) => identifierOf(t) === ident))) return;
@@ -1050,10 +1082,11 @@ export default class LinearProjects extends View {
     this.moveMenu = null; this.moveRepoFor = null;
     // The click's cx is valid only during the click; after that, `ui` is the spawn's cx.
     let ui = cx;
-    const stage = (text) => { this.moving.set(ident, text); ui.notify(); };
-    const report = { step: (text) => stage(text.replace(`Starting ${ident}: `, "")), log() {} };
+    const stage = (text) => { this.moving.set(ident, text); ui.notify(); logEvent("step", `${ident} move: ${text}`); };
+    const report = { step: (text) => stage(text.replace(`Starting ${ident}: `, "")), log: (text, level) => logEvent(level === "error" ? "error" : "step", `${ident} move: ${text}`) };
     const fromHost = space.machine ? "cloud" : "local", fromRepo = repoOfFolder(space.folder);
     const to = { host: change.host ?? fromHost, repo: change.repo ?? fromRepo };
+    logEvent("step", `${ident} move: from ${fromHost} in ${fromRepo} to ${to.host} in ${to.repo}`);
     stage("Reading the issue");
     cx.spawn(async (cx) => {
       ui = cx;
@@ -1145,8 +1178,8 @@ export default class LinearProjects extends View {
     const { ident, name } = entry;
     if (this.moving.has(ident)) return;
     let ui = cx;
-    const stage = (text) => { this.moving.set(ident, text); ui.notify(); };
-    const report = { step: (text) => stage(text.replace(`Starting ${ident}: `, "")), log() {} };
+    const stage = (text) => { this.moving.set(ident, text); ui.notify(); logEvent("step", `${ident} restart: ${text}`); };
+    const report = { step: (text) => stage(text.replace(`Starting ${ident}: `, "")), log: (text, level) => logEvent(level === "error" ? "error" : "step", `${ident} restart: ${text}`) };
     stage("Reading the issue");
     cx.spawn(async (cx) => {
       ui = cx;
@@ -1385,6 +1418,7 @@ export default class LinearProjects extends View {
         .children(queues.map((c) => this.queueRow(c, t))))
       .child(h_flex().flex_none().px(10).py(8).gap(8).items_center().border_t(1).border_color(t.border).text_size(11)
         .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`~/.config/herdr-app/${QUEUES_FILE}`))
+        .child(this.button("open-log", "Log", () => openLog(), t))
         .when(Boolean(this.queues), (e) => e.child(this.button("new-queue", "+ New queue", (cx) => this.go({ kind: "new" }, cx), t, { accent: true }))));
   }
 
