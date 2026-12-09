@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.3 (2026-12-09)
+
+### Log
+
+- **A log file.** A notification goes away after some seconds, so the cause of an error was often lost. The mod now writes each notification, each poll report line, and each step of a move or a Restart to `~/.config/herdr-app/linear-queues.log`. It also writes the machine, the folder, and the agent command of each space that it opens. Each line starts with the time in UTC. The file keeps the last 5,000 lines.
+- **Log button.** The new "Log" button at the bottom of the panel opens the file in your text editor. Each error notification also gives the path of the file.
+
+### Fixes
+
+- **A move from cloud to local.** A move from a cloud instance to this computer could stop with "Herdr did not open the issue's space". A move starts from a click, and a new space from a click opens on the machine of the focused space when it has no machine. So Herdr could try to open the local space on a cloud instance, where its folder does not exist. The mod now always opens a local space on this computer. To recover an issue that this stopped, set it to To Do in Linear, and the next poll starts it on this computer.
+
 ## 2.1.2 (2026-12-08)
 
 ### Fixes
