@@ -52,13 +52,14 @@ function notify(n) {
 }
 const SWEEP_MS = 30 * 60 * 1000;
 
-// Optional ~/.config/herdr-app/linear-queues-settings.json: { "codeDir": "Code", "defaultRepo": "calendar", "agentHost": "local" },
+// Optional ~/.config/herdr-app/linear-queues-settings.json: { "codeDir": "Code", "defaultRepo": "calendar", "agentHost": "local", "cleanUpWhilePaused": false },
 // plus the prompt settings (see prompts.js). codeDir is under the home folder and holds the repos the
-// repo menu lists. defaultRepo is the repo a queue uses when it picks none. teamViews is read only to
+// repo menu lists. defaultRepo is the repo a queue uses when it picks none. cleanUpWhilePaused makes a
+// paused queue's polls clean up without starting issues. teamViews is read only to
 // turn old team views into queues. The Settings page writes the file; `raw` keeps keys it does not know.
 const CONFIG_FILE = "linear-queues-settings.json";
 const configPath = () => `${appHome()}/${CONFIG_FILE}`;
-const config = { codeDir: "Code", defaultRepo: null, teamViews: [], agentHost: "local", prompts: parsePrompts(), raw: {}, text: null };
+const config = { codeDir: "Code", defaultRepo: null, teamViews: [], agentHost: "local", cleanUpWhilePaused: false, prompts: parsePrompts(), raw: {}, text: null };
 
 function applyConfig(raw) {
   config.raw = raw ?? {};
@@ -66,6 +67,7 @@ function applyConfig(raw) {
   config.defaultRepo = typeof raw?.defaultRepo === "string" && raw.defaultRepo.trim() ? raw.defaultRepo.trim() : null;
   config.teamViews = parseTeamViews(raw?.teamViews);
   config.agentHost = parseHost(raw?.agentHost) ?? "local";
+  config.cleanUpWhilePaused = raw?.cleanUpWhilePaused === true;
   config.prompts = parsePrompts(raw ?? {});
 }
 
@@ -483,7 +485,9 @@ export default class LinearProjects extends View {
     const now = Date.now();
     for (const queue of this.queues ?? []) {
       const { id, pollMinutes, paused } = queue;
-      if (!paused && pollMinutes && now - this.pollClock(id).at >= pollMinutes * 60000) this.poll(id, cx);
+      if (!pollMinutes || now - this.pollClock(id).at < pollMinutes * 60000) continue;
+      if (!paused) this.poll(id, cx);
+      else if (config.cleanUpWhilePaused) this.poll(id, cx, { cleanUpOnly: true });
     }
   }
 
@@ -495,7 +499,8 @@ export default class LinearProjects extends View {
   }
 
   // Every poll restarts the clock. "Poll now" during a poll only notes that one is running.
-  poll(queueId, cx) {
+  // A cleanup-only poll does all of a poll except the starts, for a paused queue.
+  poll(queueId, cx, { cleanUpOnly = false } = {}) {
     if (this.polling.has(queueId)) {
       this.polls.get(queueId)?.log.push({ at: Date.now(), text: "A poll is already running, so Poll now waits for it.", level: "info" });
       return cx.notify();
@@ -511,7 +516,7 @@ export default class LinearProjects extends View {
           logEvent(level === "error" ? "error" : "poll", `${this.queueById(queueId)?.name ?? queueId}: ${text}`);
         },
       };
-      try { clock.result = await this.runPoll(queueId, report); }
+      try { clock.result = await this.runPoll(queueId, report, { cleanUpOnly }); }
       catch (e) {
         clock.result = `failed: ${e.message ?? e}`; clock.failed = true;
         report.log(`Failed: ${e.message ?? e}`, "error");
@@ -522,7 +527,7 @@ export default class LinearProjects extends View {
     cx.notify();
   }
 
-  async runPoll(queueId, report) {
+  async runPoll(queueId, report, { cleanUpOnly = false } = {}) {
     this.apiKey ??= await loadApiKey();
     if (!this.viewerId) throw new Error("your Linear user is not loaded yet");
     report.step("Asking Linear for the queue's open issues");
@@ -552,6 +557,15 @@ export default class LinearProjects extends View {
     await this.backUpCloudAgents(queueSpaces.filter((s) => !cleaned.includes(identifierOf(s))), report);
 
     const openTabs = tabs.length - cleaned.length;
+    const summary = (started = []) => [
+      `${openTabs + started.length}/${maxAgents} agents`,
+      cleanUpOnly && "cleanup only",
+      started.length && `started ${started.join(", ")}`,
+      cleaned.length && `cleaned up ${cleaned.join(", ")}`,
+      swept.length && `swept ${swept.length} old worktree${swept.length === 1 ? "" : "s"}`,
+      ended.length && `ended the cloud agent${ended.length === 1 ? "" : "s"} for ${ended.join(", ")}`,
+    ].filter(Boolean).join(" · ");
+    if (cleanUpOnly) { report.log("The queue is paused, so this poll only cleans up and starts no issue."); return summary(); }
     const tabIdents = new Set(spaces().flatMap((s) => s.tabs.map(identifierOf)).filter(Boolean));
     const ready = readyIssues(issues, { tabIdents, viewerId: this.viewerId }).filter((i) => !this.moving.has(i.identifier)), free = Math.max(0, maxAgents - openTabs);
     const picks = ready.slice(0, free);
@@ -574,13 +588,7 @@ export default class LinearProjects extends View {
         notify({ title: `Could not start ${issue.identifier}`, body: String(e.message ?? e), level: "error" });
       }
     }
-    return [
-      `${openTabs + started.length}/${maxAgents} agents`,
-      started.length && `started ${started.join(", ")}`,
-      cleaned.length && `cleaned up ${cleaned.join(", ")}`,
-      swept.length && `swept ${swept.length} old worktree${swept.length === 1 ? "" : "s"}`,
-      ended.length && `ended the cloud agent${ended.length === 1 ? "" : "s"} for ${ended.join(", ")}`,
-    ].filter(Boolean).join(" · ");
+    return summary(started);
   }
 
   // `cleanUp` finds worktrees through their issue tab, so one whose tab was closed by hand stays. This
@@ -1320,7 +1328,9 @@ export default class LinearProjects extends View {
     const clock = this.pollClock(queue.id);
     const last = clock.result ? `Last poll ${ago(new Date(clock.at).toISOString())} ago, took ${duration(clock.took)}: ${clock.result}` : "No poll yet";
     const nextMinutes = Math.max(0, Math.ceil((clock.at + queue.pollMinutes * 60000 - Date.now()) / 60000));
-    return queue.paused ? `Paused · ${last}` : queue.pollMinutes ? `${last} · next in ${nextMinutes ? pollLabel(nextMinutes) : "<1m"}` : last;
+    const next = `next in ${nextMinutes ? pollLabel(nextMinutes) : "<1m"}`;
+    if (queue.paused) return config.cleanUpWhilePaused && queue.pollMinutes ? `Paused, cleanup only · ${last} · ${next}` : `Paused · ${last}`;
+    return queue.pollMinutes ? `${last} · ${next}` : last;
   }
 
   // While a poll runs: what it does now, and for how long. Below: what this poll, or the last one, did.
@@ -1395,7 +1405,7 @@ export default class LinearProjects extends View {
   queueRow(queue, t) {
     const running = spaces().filter((s) => issueQueueOf(s) === queue.id).length;
     const host = (queue.host ?? config.agentHost) === "cloud" ? "Cloud" : "Local";
-    const meta = [queue.paused ? "Paused" : queue.pollMinutes ? `Polls every ${pollLabel(queue.pollMinutes)}` : "Polling off",
+    const meta = [queue.paused ? (config.cleanUpWhilePaused && queue.pollMinutes ? "Paused, cleanup only" : "Paused") : queue.pollMinutes ? `Polls every ${pollLabel(queue.pollMinutes)}` : "Polling off",
       `${running}/${queue.maxAgents} agents`, host].join(" · ");
     return v_flex().id(`queue-${queue.id}`).flex_none().px(10).py(7).gap(3).rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.go({ kind: "queue", id: queue.id }, cx))
@@ -2047,6 +2057,12 @@ export default class LinearProjects extends View {
               .child(div().text_color(t.foreground).child(config.defaultRepo ?? "none"))
               .child(div().text_size(9).text_color(t.dim).child("▾"))))
           .children([this.repoPicker?.target === SETTINGS_TARGET ? this.repoPickerView(t) : null].filter(Boolean))))
+        .child(this.settingsGroup("settings-polling", "Polling", t, h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(config.cleanUpWhilePaused
+            ? "A paused queue still polls on its timer, but its polls only clean up Done and Canceled issues. They start no issue."
+            : "A paused queue does not poll."))
+          .child(this.button("clean-up-while-paused", config.cleanUpWhilePaused ? "Cleanup while paused: On" : "Cleanup while paused: Off",
+            (cx) => this.saveSetting({ cleanUpWhilePaused: !config.cleanUpWhilePaused }, cx), t, { accent: config.cleanUpWhilePaused }))))
         .child(this.settingsGroup("settings-skill", "Skill", t, v_flex().gap(6)
           .child(div().whitespace_normal().text_color(t.dim).child("The first message runs this skill, for example /start-issue CAL-123. The skills are the folders in ~/.claude/skills. Cloud instances get a copy of the skill at each start."))
           .child(h_flex().flex_wrap().gap(6).items_center()

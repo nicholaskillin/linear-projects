@@ -7,7 +7,7 @@ The panel is for settings only. To read and change issues in Herdr, use the `lin
 ## How it works
 
 - **Queues.** "+ New queue" starts from a Linear project or team, or from scratch. A queue's page edits its conditions (Project, Team, Label, Project label, Assignee, Status, Priority, Milestone, Blocked) and shows the issues they match now. New queues start with "Assignee is No one, Me", "Status is To Do" and "Blocked is not".
-- **Polls.** Each poll closes the spaces of Done and Canceled issues, then starts ready issues in the free slots. Ready means the queue matches the issue and the issue has no space yet. Your issues start first, then unassigned ones. A start assigns the issue to you and sets it In Progress.
+- **Polls.** Each poll closes the spaces of Done and Canceled issues, then starts ready issues in the free slots. Ready means the queue matches the issue and the issue has no space yet. Your issues start first, then unassigned ones. A start assigns the issue to you and sets it In Progress. Pause stops the polls. With "Cleanup while paused" on in Settings, each paused queue still polls on its timer, but its polls only clean up and start no issue.
 - **Moves.** "Move ▾" on a running issue starts it again on the other host, in another repo, or both, from its pushed branch. It refuses while any work is not pushed.
 - **Settings.** The gear opens the agent command, the skill and its `SKILL.md`, the first-message template, and the cloud setup.
 
@@ -31,7 +31,7 @@ You need Herdr and Claude Code.
    { "id": "linear-queues", "type": "block", "size": { "weight": 1 }, "min": 160, "content": { "mod": "linear-queues" } }
    ```
 4. Optional: run `./migrate.sh` while Herdr is open to switch your layouts to the `project-spaces` sidebar, which groups issue spaces by queue.
-5. Optional: copy `linear-queues-settings.example.json` to `~/.config/herdr-app/linear-queues-settings.json` to set `codeDir`, `defaultRepo` or `agentHost`.
+5. Optional: copy `linear-queues-settings.example.json` to `~/.config/herdr-app/linear-queues-settings.json` to set `codeDir`, `defaultRepo`, `agentHost` or `cleanUpWhilePaused`.
 
 To update, run `git pull && ./install.sh`. Coming from 1.x, the install script switches your layouts, and the mod turns your projects into queues the first time it runs. See the [2.0.0 notes](CHANGELOG.md).
 
