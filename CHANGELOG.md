@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.0 (2026-12-09)
+
+### Polling
+
+- **Cleanup while paused.** Settings has a new Polling box with the button "Cleanup while paused". When it is on, each paused queue still polls on its "Every" timer, but its polls only clean up. They close the spaces of Done and Canceled issues, sweep old worktrees and cloud machines, and back up cloud conversations. They start no issue. A paused queue then shows "Paused, cleanup only". The setting is off by default, and it is saved as `cleanUpWhilePaused` in `linear-queues-settings.json`. A queue with polling off gets no cleanup.
+
 ## 2.1.3 (2026-12-09)
 
 ### Log
