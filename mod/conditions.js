@@ -19,10 +19,13 @@ export const FIELDS = [
   { key: "status", label: "Status" },
   { key: "priority", label: "Priority" },
   { key: "milestone", label: "Milestone", none: "No milestone" },
+  { key: "sla", label: "SLA", none: "No SLA" },
   { key: "blocked", label: "Blocked", fixed: "by an open issue" },
 ];
 
 export const PRIORITIES = [[1, "Urgent"], [2, "High"], [3, "Medium"], [4, "Low"], [0, "No priority"]];
+// Linear's SlaStatus values for open issues. Completed and Failed are for closed ones, which queues leave out.
+export const SLA_STATUSES = [["Breached", "Breached"], ["HighRisk", "High risk"], ["MediumRisk", "Medium risk"], ["LowRisk", "Low risk"]];
 // New queues start with these, so a poll starts only To Do issues that are unassigned or yours and not
 // blocked. Each is a normal condition that you can change or remove. `todoNames` are the names of your
 // teams' Todo-type statuses, for example ["To Do"]; with none, the Status condition is left out.
@@ -37,6 +40,7 @@ export function defaultConditions(todoNames = []) {
 // Each field: the IssueFilter key, and the key inside it that the values compare with.
 const PATHS = {
   project: ["project", "id"], team: ["team", "key"], assignee: ["assignee", "id"], status: ["state", "name"], priority: ["priority"], milestone: ["projectMilestone", "id"],
+  sla: ["slaStatus"],
 };
 
 const isObject = (v) => v != null && typeof v === "object" && !Array.isArray(v);
@@ -74,11 +78,11 @@ function parsePart(item) {
   if (key === "project" && only(value)?.[0] === "labels") return labelCondition("projectLabel", value.labels);
   const fields = Object.keys(PATHS).filter((f) => PATHS[f][0] === key);
   if (!fields.length) return null;
-  if (!PATHS[fields[0]][1]) {
+  const [subKey, c] = only(value) ?? [];
+  if (!PATHS[fields[0]][1] && subKey !== "null") {
     const cmp = comparison(value);
     return cmp ? { field: fields[0], ...cmp } : null;
   }
-  const [subKey, c] = only(value) ?? [];
   if (subKey === "null") {
     const field = fields.find((f) => fieldDef(f).none);
     return field && typeof c === "boolean" ? { field, negate: !c, values: [NONE] } : null;

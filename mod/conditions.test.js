@@ -51,6 +51,7 @@ test("each field reads back the filter it writes", () => {
     { field: "priority", negate: true, values: [0, 4] },
     { field: "milestone", negate: false, values: ["m1"] },
     { field: "projectLabel", negate: false, values: ["pl1"] },
+    { field: "sla", negate: false, values: ["Breached", "HighRisk"] },
   ];
   const filter = toFilter(conditions);
   assert.deepEqual(filter.and[2], { labels: { some: { id: { in: ["l1"] } } } });
@@ -105,4 +106,13 @@ test("project filters: lead, status and team, with is and is not", () => {
   assert.deepEqual(match([{ field: "projectStatus", negate: true, values: ["completed"] }]), [true, true, false]);
   assert.deepEqual(match([{ field: "team", negate: false, values: ["ENG"] }]), [false, true, true]);
   assert.deepEqual(match([{ field: "lead", negate: false, values: [] }]), [true, true, true], "a filter with no values matches all");
+});
+
+test("the SLA condition reads back its statuses and No SLA", () => {
+  const is = { field: "sla", negate: false, values: [NONE, "Breached"] };
+  assert.deepEqual(toFilter([is]), { or: [{ slaStatus: { null: true } }, { slaStatus: { in: ["Breached"] } }] });
+  assert.deepEqual(toConditions(toFilter([is])), [is]);
+  const none = { field: "sla", negate: true, values: [NONE] };
+  assert.deepEqual(toFilter([none]), { slaStatus: { null: false } });
+  assert.deepEqual(toConditions(toFilter([none])), [none]);
 });

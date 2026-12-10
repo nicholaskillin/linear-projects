@@ -8,13 +8,13 @@ import { loadApiKey, gql } from "./api.js";
 import {
   VIEWER_QUERY, TEAM_PROJECTS_QUERY, LABELS_QUERY, PROJECT_LABELS_QUERY, USERS_QUERY, MILESTONES_QUERY, UPDATE_ISSUE, QUEUE_ISSUES_QUERY, ISSUE_QUERY, ISSUE_STATE_QUERY, BRANCH_ISSUE_QUERY, TEAM_STATES_QUERY, MAX_PAGES,
   PROJECT_GROUPS, CLOSED_STATE_TYPES, parseTeamViews, parseProject, parseIssue, sortStates, groupBy, byName, identifierOf,
-  shortDate, ago, claimInput,
+  shortDate, ago, claimInput, slaSummary,
 } from "./linear.js";
 import {
   QUEUES_FILE, MAX_AGENTS_LIMIT, projectQueue, teamQueue, scratchQueue, parseQueues, serializeQueues, openIssuesFilter, migrateQueues,
   stepPoll, pollLabel,
 } from "./queues.js";
-import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRIORITIES, toConditions, toFilter, toggleValue, projectMatches } from "./conditions.js";
+import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRIORITIES, SLA_STATUSES, toConditions, toFilter, toggleValue, projectMatches } from "./conditions.js";
 import { DEFAULT_SCHEDULE, WEEK_ORDER, DAY_LABELS, parseSchedule, scheduleToConfig, inSchedule, nextStart, scheduleLabel, startLabel, timeLabel, stepTime, toggleDay } from "./schedule.js";
 import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToConfig, parseCommand, startTask } from "./prompts.js";
 import { issueTabs, readyIssues, pickupOrder, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
@@ -1549,6 +1549,7 @@ export default class LinearProjects extends View {
     if (field === "project") return this.projectsLoaded ? { items: this.projects.map((p) => ({ value: p.id, label: p.name, hint: p.status, color: p.statusColor })) } : {};
     if (field === "team") return { items: this.teams.map((tm) => ({ value: tm.key, label: tm.name ?? tm.key, hint: tm.key })) };
     if (field === "priority") return { items: PRIORITIES.map(([value, label]) => ({ value, label })) };
+    if (field === "sla") return { items: SLA_STATUSES.map(([value, label]) => ({ value, label })) };
     if (field === "projectStatus") return { items: PROJECT_GROUPS.map(([value, label]) => ({ value, label })) };
     if (field === "assignee" || field === "lead") {
       const people = this.optionList("assignee", cx);
@@ -1731,6 +1732,7 @@ export default class LinearProjects extends View {
       const space = spaceOf.get(issue.identifier);
       const ready = !space;
       const who = issue.assigneeId === this.viewerId ? "You" : issue.assigneeName ?? "Unassigned";
+      const sla = slaSummary(issue.sla), slaColor = { breached: t.ansi1, high: t.ansi1, medium: t.ansi3 }[sla?.risk] ?? t.dim;
       return v_flex().id(`match-${issue.id}`).flex_none().px(8).py(5).gap(2).rounded(6).cursor_pointer().hover((s) => s.bg(t.hover))
         .tooltip(space ? "Open its space" : "Open in Linear")
         .on_click(() => (space ? run("space.select", { id: space.id }) : openUrl(issue.url)))
@@ -1740,6 +1742,7 @@ export default class LinearProjects extends View {
         .child(h_flex().gap(6).items_center().text_color(t.dim)
           .child(this.dot(issue.stateColor, t)).child(div().flex_none().child(issue.state))
           .child(div().flex_none().child(`· ${who}`))
+          .when(Boolean(sla), (e) => e.child(div().flex_none().text_color(slaColor).child(`· ${sla.text}`)))
           .when(issue.blockedBy.length > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`· blocked by ${issue.blockedBy.join(", ")}`)))
           .when(Boolean(space), (e) => e.child(div().flex_none().text_color(t.accent).child("· running")))
           .when(ready, (e) => e.child(div().flex_none().text_color(t.ansi2).child("· ready"))));

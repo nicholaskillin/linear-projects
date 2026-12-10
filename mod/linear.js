@@ -18,7 +18,7 @@ export const TEAM_PROJECTS_QUERY = `query($team: String!, $after: String) {
 
 const ISSUE_FIELDS = `id identifier title url priority priorityLabel branchName sortOrder
   state { name type color position } team { id key } assignee { id name } labels { nodes { name color } }
-  project { id } projectMilestone { id name sortOrder }`;
+  project { id } projectMilestone { id name sortOrder } slaBreachesAt slaHighRiskAt slaMediumRiskAt`;
 
 const BLOCKERS = `inverseRelations(first: 20) { nodes { type issue { identifier state { type } } } }`;
 
@@ -118,6 +118,7 @@ export function parseIssue(n) {
     milestone: n.projectMilestone
       ? { id: n.projectMilestone.id, name: n.projectMilestone.name, sortOrder: n.projectMilestone.sortOrder ?? 0 }
       : null,
+    sla: n.slaBreachesAt ? { breachesAt: n.slaBreachesAt, highRiskAt: n.slaHighRiskAt ?? null, mediumRiskAt: n.slaMediumRiskAt ?? null } : null,
     comments, // newest first; the first message shows as many as the settings say
   };
 }
@@ -164,3 +165,12 @@ function shortDuration(ms) {
 }
 
 export const ago = (iso, now = Date.now()) => shortDuration(now - Date.parse(iso));
+
+// The SLA as the issue row shows it: { text, risk }, where risk is breached, high, medium or low. Null with no SLA.
+export function slaSummary(sla, now = Date.now()) {
+  if (!sla) return null;
+  const breaches = Date.parse(sla.breachesAt), reached = (iso) => iso != null && now >= Date.parse(iso);
+  if (now >= breaches) return { text: `SLA breached ${shortDuration(now - breaches)} ago`, risk: "breached" };
+  const risk = reached(sla.highRiskAt) ? "high" : reached(sla.mediumRiskAt) ? "medium" : "low";
+  return { text: `SLA ${shortDuration(breaches - now)} left`, risk };
+}
