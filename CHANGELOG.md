@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.3.0 (2026-12-10)
+
+### Repos
+
+- **All products.** The Repo picker, the default repo in Settings, and the Move menu have a new first choice: "All products", for issues that can touch any repo. Its agents start in the code folder (`~/Code`), with no worktree. On a cloud instance, the setup checks out no branch and only sets up Claude, in the instance's `~/Code`. The queue saves it as `"repo": "*"`, and the default repo as `"defaultRepo": "*"`.
+- **Notes for All products.** The first message's `{{location}}` has two new notes, for All products agents on this computer and on a cloud instance. They tell the agent to find the repos the work belongs in and to work on the issue's branch in each one. Settings edits them with the other notes, saved as `firstMessage.allLocalNote` and `firstMessage.allCloudNote`.
+- **Cleanup.** The work check counts a folder that is not a git checkout, such as the code folder, as clean. Cleanup and moves still check the issue's branch in every repo.
+
+### Fixes
+
+- **An expired AWS login that the check missed.** The login check ran `aws sts get-caller-identity`, which can pass on role credentials that the AWS CLI cached after the SSO session ended. cloud-agent reads only the SSO token, so Herdr could not reach any cloud machine, and the panel showed no "Log in to AWS" banner. The check now runs the CLI without its cache, so it must get credentials from the SSO token, as cloud-agent does. It refreshes the token when it can and opens no browser.
+
 ## 2.2.0 (2026-12-09)
 
 ### Polling
