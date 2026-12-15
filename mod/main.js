@@ -18,7 +18,7 @@ import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRI
 import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToConfig, parseCommand, startTask } from "./prompts.js";
 import { issueTabs, readyIssues, pickupOrder, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
 import { openUrl } from "./open.js";
-import { HOSTS, AWS_PROFILE, parseHost, machineName, isCloudSpace, setupScript, folderFrom, workCheckScript, instanceWorkCheckScript, workAtRisk } from "./cloud.js";
+import { HOSTS, AWS_PROFILE, awsLoginCheckScript, parseHost, machineName, isCloudSpace, setupScript, folderFrom, workCheckScript, instanceWorkCheckScript, workAtRisk } from "./cloud.js";
 import { TRANSCRIPTS_DIR, projectDirName, backupScript, restoreScript, sessionFrom, canResume, resumeArgv } from "./transcripts.js";
 
 // Before 2.0, a queue, then a project, could have a space of its own: linked by these keys, or by its name.
@@ -863,7 +863,7 @@ export default class LinearProjects extends View {
   // never do that, so every cloud-agent call checks the login first. A good answer holds for 5 minutes.
   async awsLoggedIn() {
     if (Date.now() - this.awsCheckedAt < AWS_CHECK_MS) return true;
-    const r = await exec("aws", ["sts", "get-caller-identity", "--profile", AWS_PROFILE], { timeout: 30000 }).catch(() => null);
+    const r = await exec("bash", ["-c", awsLoginCheckScript(AWS_PROFILE)], { timeout: 30000 }).catch(() => null);
     if (r?.code !== 0) { this.awsExpired = true; return false; }
     this.awsCheckedAt = Date.now();
     if (this.awsExpired) { this.awsExpired = false; this.notes.delete("aws-login"); }

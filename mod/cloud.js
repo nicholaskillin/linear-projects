@@ -93,6 +93,22 @@ export function folderFrom(output) {
   return line.slice(PATH_MARK.length).trim();
 }
 
+// Whether the profile's AWS SSO login works for cloud-agent. A plain `aws sts get-caller-identity` can pass
+// on role credentials that the CLI cached in ~/.aws/cli/cache after the SSO session ended, while
+// cloud-agent, which reads only the SSO token, fails. So the check runs the CLI with a home folder whose
+// .aws holds the real config and SSO token cache but no CLI cache: it must get new role credentials from
+// the SSO token, refreshing the token if it can, just as cloud-agent would. It opens no browser.
+export function awsLoginCheckScript(profile) {
+  return [
+    "set -e",
+    `tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT`,
+    `mkdir -p "$tmp/.aws"`,
+    `ln -s "\${AWS_CONFIG_FILE:-$HOME/.aws/config}" "$tmp/.aws/config"`,
+    `ln -s "$HOME/.aws/sso" "$tmp/.aws/sso"`,
+    `HOME="$tmp" aws sts get-caller-identity --profile ${shq(profile)} --query Arn --output text`,
+  ].join("\n");
+}
+
 // "dirty", "unpushed <count>" or "clean". Commits count as pushed when origin has them on any branch.
 // A folder that is not a checkout (the code folder of an All products issue) holds nothing to push.
 export function workCheckScript(path) {

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { machineName, isCloudSpace, parseHost, setupScript, workCheckScript, instanceWorkCheckScript, workAtRisk, folderFrom } from "./cloud.js";
+import { machineName, isCloudSpace, parseHost, awsLoginCheckScript, setupScript, workCheckScript, instanceWorkCheckScript, workAtRisk, folderFrom } from "./cloud.js";
 
 const shq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -125,3 +125,20 @@ test("the instance work check looks at the issue's branch in every repo", () => 
   assert.equal(check(), "dirty");
 });
 
+test("the AWS login check sees the SSO token cache but not the CLI's cached role credentials", () => {
+  const home = mkdtempSync(join(tmpdir(), "aws-check-"));
+  // A fake aws prints what it was given and what its home folder holds.
+  const sh = (script, env = {}) => execFileSync("bash", ["-c", script], { env: { ...process.env, HOME: home, PATH: `${home}/bin:${process.env.PATH}`, ...env }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  sh(`set -e
+    mkdir -p "$HOME/bin" "$HOME/.aws/sso/cache" "$HOME/.aws/cli/cache"
+    echo '[profile p]' > "$HOME/.aws/config"; echo token > "$HOME/.aws/sso/cache/t.json"; echo creds > "$HOME/.aws/cli/cache/c.json"
+    printf '%s\\n' '#!/bin/bash' 'echo "args: $*"' 'cat "$HOME/.aws/config" "$HOME/.aws/sso/cache/t.json"' 'ls "$HOME/.aws/cli/cache" 2>/dev/null && echo "saw the cli cache"; exit 0' > "$HOME/bin/aws"
+    chmod +x "$HOME/bin/aws"`);
+  const out = sh(awsLoginCheckScript("o'p"));
+  assert.match(out, /args: sts get-caller-identity --profile o'p --query Arn --output text/);
+  assert.match(out, /\[profile p\]\ntoken/);
+  assert.doesNotMatch(out, /saw the cli cache/);
+  assert.match(sh(awsLoginCheckScript("p"), { AWS_CONFIG_FILE: `${home}/.aws/config` }), /\[profile p\]/, "AWS_CONFIG_FILE is honored");
+  sh(`printf '%s\\n' '#!/bin/bash' 'exit 255' > "$HOME/bin/aws"`);
+  assert.throws(() => sh(awsLoginCheckScript("p")), "a failed login fails the check");
+});
