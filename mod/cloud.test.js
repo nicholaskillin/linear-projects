@@ -89,6 +89,21 @@ test("setup with no skill and no Claude settings only checks out the branch", ()
   assert.equal(state.projects[`${home}/Code/calendar`].hasTrustDialogAccepted, true);
 });
 
+test("setup for All products starts in the code folder and checks out nothing", () => {
+  const home = mkdtempSync(join(tmpdir(), "cloud-test-"));
+  const sh = (script) => execFileSync("bash", ["-c", script], { env: { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: "/dev/null" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  sh(`set -e
+    git init -q -b main "$HOME/origin" && cd "$HOME/origin" && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m first
+    git clone -q "$HOME/origin" "$HOME/Code/calendar"`);
+  const skill = "---\nname: start-issue\n---\nHi\n";
+  const script = setupScript({ codeDir: "Code", repo: null, branch: "b", skillName: "start-issue", skill, setup: { trustFolder: true } });
+  assert.equal(folderFrom(sh(script)), `${home}/Code`);
+  assert.equal(sh(`git -C "${home}/Code/calendar" branch --show-current`).trim(), "main", "no repo changes branch");
+  assert.equal(readFileSync(`${home}/.claude/skills/start-issue/SKILL.md`, "utf8"), skill);
+  assert.equal(JSON.parse(readFileSync(`${home}/.claude.json`, "utf8")).projects[`${home}/Code`].hasTrustDialogAccepted, true);
+  assert.equal(sh(workCheckScript(`${home}/Code`)).trim(), "clean", "the code folder is not a checkout");
+});
+
 test("the instance work check looks at the issue's branch in every repo", () => {
   const home = mkdtempSync(join(tmpdir(), "cloud-test-"));
   const sh = (script) => execFileSync("bash", ["-c", script], { env: { ...process.env, HOME: home, GIT_CONFIG_GLOBAL: "/dev/null" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
@@ -109,3 +124,4 @@ test("the instance work check looks at the issue's branch in every repo", () => 
   sh(`echo x > "$HOME/Code/people/x.txt"`);
   assert.equal(check(), "dirty");
 });
+

@@ -16,7 +16,7 @@ import {
 } from "./queues.js";
 import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRIORITIES, toConditions, toFilter, toggleValue, projectMatches } from "./conditions.js";
 import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToConfig, parseCommand, startTask } from "./prompts.js";
-import { issueTabs, readyIssues, pickupOrder, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
+import { issueTabs, readyIssues, pickupOrder, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
 import { openUrl } from "./open.js";
 import { HOSTS, AWS_PROFILE, parseHost, machineName, isCloudSpace, setupScript, folderFrom, workCheckScript, instanceWorkCheckScript, workAtRisk } from "./cloud.js";
 import { TRANSCRIPTS_DIR, projectDirName, backupScript, restoreScript, sessionFrom, canResume, resumeArgv } from "./transcripts.js";
@@ -186,11 +186,13 @@ function transcriptDir(ident) {
 
 // Where an agent ran, for the handoff and resume notes.
 const fromText = ({ host, repo }, { gone = false } = {}) =>
-  `${host === "cloud" ? `a cloud instance${gone ? " that no longer exists" : ""}` : "this computer"}${repo ? `, in ${repo}` : ""}`;
+  `${host === "cloud" ? `a cloud instance${gone ? " that no longer exists" : ""}` : "this computer"}${repo ? `, in ${repoLabel(repo)}` : ""}`;
 
 const nextHost = (current) => [null, ...HOSTS][([null, ...HOSTS].indexOf(current) + 1) % (HOSTS.length + 1)];
 // Remote repos sit in the same folder under the instance's home; an absolute local codeDir cannot apply there.
 const remoteCodeDir = () => (config.codeDir.startsWith("/") ? "Code" : config.codeDir);
+// An issue space's repo; a space in the code folder, here or on an instance, is All products.
+const folderRepo = (folder) => repoOfFolder(folder, [codeDir().split("/").pop(), remoteCodeDir().split("/").pop()]);
 
 const sleep = (seconds) => exec("sleep", [String(seconds)]);
 
@@ -313,10 +315,12 @@ export default class LinearProjects extends View {
     this.templateInput = TextareaState.new({ placeholder: "Template" }); this.templateInput.set_auto_grow(4, 14);
     this.localNoteInput = TextareaState.new({ placeholder: "Note for agents on this computer" }); this.localNoteInput.set_auto_grow(2, 8);
     this.cloudNoteInput = TextareaState.new({ placeholder: "Note for agents on cloud instances" }); this.cloudNoteInput.set_auto_grow(2, 8);
+    this.allLocalNoteInput = TextareaState.new({ placeholder: "Note for All products agents on this computer" }); this.allLocalNoteInput.set_auto_grow(2, 8);
+    this.allCloudNoteInput = TextareaState.new({ placeholder: "Note for All products agents on cloud instances" }); this.allCloudNoteInput.set_auto_grow(2, 8);
     this.handoffNoteInput = TextareaState.new({ placeholder: "Note for an agent after a move" }); this.handoffNoteInput.set_auto_grow(2, 8);
     this.resumeNoteInput = TextareaState.new({ placeholder: "Message for an agent that resumes a conversation" }); this.resumeNoteInput.set_auto_grow(2, 8);
     this.skillInput = TextareaState.new({ placeholder: "SKILL.md" }); this.skillInput.set_auto_grow(8, 30);
-    for (const input of [this.commandInput, this.templateInput, this.localNoteInput, this.cloudNoteInput, this.handoffNoteInput, this.resumeNoteInput, this.skillInput]) {
+    for (const input of [this.commandInput, this.templateInput, this.localNoteInput, this.cloudNoteInput, this.allLocalNoteInput, this.allCloudNoteInput, this.handoffNoteInput, this.resumeNoteInput, this.skillInput]) {
       input.on("change", (_e, cx) => cx.notify());
     }
     this.commandInput.on("submit", (_e, cx) => this.saveCommand(cx));
@@ -749,7 +753,7 @@ export default class LinearProjects extends View {
     const r = await exec("bash", ["-c", script], { timeout: 600000 }).catch((e) => ({ code: -1, stderr: String(e.message ?? e) }));
     if (r.code !== 0) throw new Error(`Could not back up the conversation of ${ident}: ${(r.stderr || r.stdout || "").trim()}`);
     if (r.stdout.trim() === "none") return;
-    const origin = JSON.stringify({ host: machine ? "cloud" : "local", repo: repoOfFolder(folder) });
+    const origin = JSON.stringify({ host: machine ? "cloud" : "local", repo: folderRepo(folder) });
     await exec("bash", ["-c", 'printf "%s\\n" "$1" > "$2"', "sh", origin, `${dest}/origin.json`]);
   }
 
@@ -941,9 +945,12 @@ export default class LinearProjects extends View {
     try {
       const repo = this.repoFor(queueId, ident);
       if (!repo) throw new Error("pick a repo for the queue first (Repo)");
-      step(`making its worktree in ${repo}`);
-      if (from && issue.branchName) await this.syncLocalBranch(repo, issue.branchName);
-      const worktree = issue.branchName ? await ensureWorktree(repoPath(repo), issue.branchName) : { path: repoPath(repo), created: false };
+      // All products makes no worktree: the agent starts in the code folder and makes its own.
+      const all = isAllProducts(repo);
+      step(all ? `starting it in ${codeDir().replace(home(), "~")}, with no worktree` : `making its worktree in ${repo}`);
+      if (from && issue.branchName && !all) await this.syncLocalBranch(repo, issue.branchName);
+      const worktree = all ? { path: codeDir(), created: false }
+        : issue.branchName ? await ensureWorktree(repoPath(repo), issue.branchName) : { path: repoPath(repo), created: false };
       const folder = worktree.path;
       const prompts = config.prompts, argv = parseCommand(prompts.command);
       if (prompts.skill) await readSkill(prompts.skill);
@@ -951,7 +958,7 @@ export default class LinearProjects extends View {
       const session = await this.restoreTranscript(ident, argv, { folder }, report);
       step("reading the issue and its comments");
       const full = parseIssue((await gql(this.apiKey, ISSUE_QUERY, { id: ident })).issue);
-      const task = startTask(full, prompts, { from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
+      const task = startTask(full, prompts, { all, from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
       step("opening its space");
       const launch = direnvLaunchArgv(session ? resumeArgv(argv, session) : argv, { allow: worktree.created });
       // Without a machine, a space.new from a click (a move) opens on the focused space's machine,
@@ -985,10 +992,11 @@ export default class LinearProjects extends View {
       if (!issue.branchName) throw new Error("the issue has no branch name in Linear");
       const repo = this.repoFor(queueId, ident);
       if (!repo) throw new Error("pick a repo for the queue first (Repo)");
+      const all = isAllProducts(repo);
       const prompts = config.prompts, argv = parseCommand(prompts.command);
       const skill = prompts.skill ? await readSkill(prompts.skill) : "";
-      step("checking its branch for local commits");
-      await this.refuseLocalWork(ident, repo, issue.branchName);
+      // An All products branch can be in any repo; a move checks them all for work that is not pushed.
+      if (!all) { step("checking its branch for local commits"); await this.refuseLocalWork(ident, repo, issue.branchName); }
       step("checking your AWS login");
       if (!(await this.awsLoggedIn())) throw new Error(AWS_EXPIRED);
       if (machines().find((m) => m.name === machine)?.layout === "unavailable") {
@@ -1006,8 +1014,8 @@ export default class LinearProjects extends View {
       }
       step(`waiting for Herdr to connect to ${machine}`);
       await this.waitForMachine(machine);
-      step(`checking out ${issue.branchName} and setting up Claude on the instance`);
-      const script = setupScript({ codeDir: remoteCodeDir(), repo, branch: issue.branchName, skillName: prompts.skill, skill, setup: prompts.cloudSetup });
+      step(all ? "setting up Claude on the instance" : `checking out ${issue.branchName} and setting up Claude on the instance`);
+      const script = setupScript({ codeDir: remoteCodeDir(), repo: all ? null : repo, branch: issue.branchName, skillName: prompts.skill, skill, setup: prompts.cloudSetup });
       const setup = await exec("bash", ["-lc", script], { on: machine, timeout: 300000 });
       if (setup.code !== 0) throw new Error(`setup on ${machine} failed: ${(setup.stderr || setup.stdout).trim()}`);
       const folder = folderFrom(setup.stdout);
@@ -1015,7 +1023,7 @@ export default class LinearProjects extends View {
       const session = await this.restoreTranscript(ident, argv, { machine, folder }, report);
       step("reading the issue and its comments");
       const full = parseIssue((await gql(this.apiKey, ISSUE_QUERY, { id: ident })).issue);
-      const task = startTask(full, prompts, { cloud: true, from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
+      const task = startTask(full, prompts, { cloud: true, all, from: from ?? (session && await this.resumedFrom(ident)), resumed: Boolean(session) });
       step("opening its space");
       await this.openIssueSpace(ident, queueId, { name: `${ident} ${issue.title}`, tab: ident, machine, folder, argv: session ? resumeArgv(argv, session) : argv, task, focus: false });
     } finally { this.starting.delete(ident); }
@@ -1092,9 +1100,9 @@ export default class LinearProjects extends View {
     let ui = cx;
     const stage = (text) => { this.moving.set(ident, text); ui.notify(); logEvent("step", `${ident} move: ${text}`); };
     const report = { step: (text) => stage(text.replace(`Starting ${ident}: `, "")), log: (text, level) => logEvent(level === "error" ? "error" : "step", `${ident} move: ${text}`) };
-    const fromHost = space.machine ? "cloud" : "local", fromRepo = repoOfFolder(space.folder);
+    const fromHost = space.machine ? "cloud" : "local", fromRepo = folderRepo(space.folder);
     const to = { host: change.host ?? fromHost, repo: change.repo ?? fromRepo };
-    logEvent("step", `${ident} move: from ${fromHost} in ${fromRepo} to ${to.host} in ${to.repo}`);
+    logEvent("step", `${ident} move: from ${fromHost} in ${repoLabel(fromRepo)} to ${to.host} in ${repoLabel(to.repo)}`);
     stage("Reading the issue");
     cx.spawn(async (cx) => {
       ui = cx;
@@ -1122,12 +1130,12 @@ export default class LinearProjects extends View {
           else if (!keepInstance) { stage("Terminating its instance"); await this.endInstance(space.machine, ident); }
         }
         const from = fromHost === "local" ? "this computer" : gone ? "a cloud instance that no longer exists, so only its pushed work is left" : "a cloud instance";
-        await this.startIssue(issue, queueId, report, { from: `${from}, in ${fromRepo}` });
-        notify({ title: `Moved ${ident}`, body: `It runs ${to.host === "cloud" ? "on a cloud instance" : "on this computer"}, in ${to.repo}.` });
+        await this.startIssue(issue, queueId, report, { from: `${from}, in ${repoLabel(fromRepo)}` });
+        notify({ title: `Moved ${ident}`, body: `It runs ${to.host === "cloud" ? "on a cloud instance" : "on this computer"}, in ${repoLabel(to.repo)}.` });
       } catch (e) {
         const closed = !spaces().some((s) => s.id === space.id);
         notify({ title: `Could not move ${ident}`, level: "error", body: closed
-          ? `${e.message ?? e}\nIts old space is closed, and its work is pushed. Set the issue back to To Do in Linear, and the next poll starts it ${to.host === "cloud" ? "on a cloud instance" : "on this computer"}, in ${to.repo}.`
+          ? `${e.message ?? e}\nIts old space is closed, and its work is pushed. Set the issue back to To Do in Linear, and the next poll starts it ${to.host === "cloud" ? "on a cloud instance" : "on this computer"}, in ${repoLabel(to.repo)}.`
           : String(e.message ?? e) });
       } finally { this.moving.delete(ident); cx.notify(); }
     });
@@ -1146,20 +1154,20 @@ export default class LinearProjects extends View {
     const menuRow = (id, label, onClick) => h_flex().id(id).h(REPO_ROW).px(8).flex_none().items_center().rounded(5).cursor_pointer()
       .text_size(12).hover((s) => s.bg(t.selected)).on_click((_e, cx) => onClick(cx)).child(label);
     const row = ({ s, ident }) => {
-      const host = s.machine ? "cloud" : "local", repo = repoOfFolder(s.folder), stage = this.moving.get(ident);
-      const repos = (this.repos ?? []).filter((r) => r !== repo && r.toLowerCase().includes(this.repoFilter.value().trim().toLowerCase()));
+      const host = s.machine ? "cloud" : "local", repo = folderRepo(s.folder), stage = this.moving.get(ident);
+      const repos = this.repoMatches().filter((r) => r !== repo);
       return v_flex().gap(4)
         .child(h_flex().id(`running-${ident}`).gap(8).items_center().px(8).py(5).rounded(6).cursor_pointer().hover((st) => st.bg(t.hover))
           .tooltip("Open its space").on_click(() => run("space.select", { id: s.id }))
           .child(v_flex().flex_1().min_w(0).gap(2)
             .child(div().truncate().text_size(12).text_color(t.foreground).child(s.name))
-            .child(div().text_color(stage ? t.accent : t.dim).child(stage ? `Moving: ${stage}` : `${host === "cloud" ? "Cloud" : "Local"} · ${repo ?? "?"}`)))
+            .child(div().text_color(stage ? t.accent : t.dim).child(stage ? `Moving: ${stage}` : `${host === "cloud" ? "Cloud" : "Local"} · ${repoLabel(repo) ?? "?"}`)))
           .when(!stage, (e) => e.child(this.button(`move-${ident}`, "Move ▾", (cx) => {
             this.moveMenu = this.moveMenu === ident ? null : ident; this.moveRepoFor = null; this.loadRepos(cx); cx.notify();
           }, t))))
         .when(this.moveMenu === ident, (e) => e.child(v_flex().id(`move-menu-${ident}`).flex_none().p(4).rounded(7).border_1()
           .border_color(t.accent).bg(t.popover).on_mouse_down_out((_e, cx) => { this.moveMenu = null; this.moveRepoFor = null; cx.notify(); })
-          .child(menuRow(`move-host-${ident}`, host === "cloud" ? `Move to this computer, in ${repo}` : `Move to a cloud instance, in ${repo}`,
+          .child(menuRow(`move-host-${ident}`, host === "cloud" ? `Move to this computer, in ${repoLabel(repo)}` : `Move to a cloud instance, in ${repoLabel(repo)}`,
             (cx) => this.moveIssue(queue.id, s, { host: host === "cloud" ? "local" : "cloud" }, cx)))
           .child(menuRow(`move-host-repo-${ident}`, `${host === "cloud" ? "Move to this computer" : "Move to a cloud instance"}, in another repo ›`,
             (cx) => this.openMoveRepos(ident, host === "cloud" ? "local" : "cloud", cx)))
@@ -1170,7 +1178,7 @@ export default class LinearProjects extends View {
             .child(div().id(`move-repo-filter-${ident}`).flex_none().h(28).mx(4).px(8).flex().items_center().rounded(5).border_1()
               .border_color(t.border).cursor_text().on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .child(Input.new(this.repoFilter).h_full().text_size(12)))
-            .children(repos.slice(0, 12).map((r) => menuRow(`move-to-${ident}-${r}`, r, (cx) => this.moveIssue(queue.id, s, { repo: r, host: this.moveRepoFor.host }, cx)))))
+            .children(repos.slice(0, 12).map((r) => menuRow(`move-to-${ident}-${r}`, repoLabel(r), (cx) => this.moveIssue(queue.id, s, { repo: r, host: this.moveRepoFor.host }, cx)))))
           .child(div().px(8).pt(4).whitespace_normal().text_size(11).text_color(t.dim)
             .child("The work must be pushed. A new agent starts from the pushed branch and resumes this agent's conversation. Its next message says where the work was."))));
     };
@@ -1836,9 +1844,10 @@ export default class LinearProjects extends View {
     cx.notify();
   }
 
+  // All products comes first, before the repos in the code folder.
   repoMatches() {
     const filter = this.repoFilter.value().trim().toLowerCase();
-    return (this.repos ?? []).filter((r) => r.toLowerCase().includes(filter));
+    return [ALL_PRODUCTS, ...(this.repos ?? [])].filter((r) => repoLabel(r).toLowerCase().includes(filter));
   }
 
   pickRepo(repo, cx) {
@@ -1860,8 +1869,8 @@ export default class LinearProjects extends View {
     let note = null;
     if (this.repos == null) note = "Loading repos…";
     else if (this.reposError) note = `Could not list repos: ${this.reposError}`;
-    else if (!this.repos.length) note = `No git repos in ${codeDir().replace(home(), "~")}`;
     else if (!matches.length) note = "No repo matches";
+    else if (!this.repos.length) note = `No git repos in ${codeDir().replace(home(), "~")}`;
     return v_flex().id("repo-picker").flex_none().gap(3).p(5).rounded(7).border_1().border_color(t.accent).bg(t.popover)
       .text_size(12).on_mouse_down_out((_e, cx) => this.closeRepoPicker(cx))
       .child(div().id("repo-filter").flex_none().h(28).px(8).flex().items_center().rounded(5).border_1()
@@ -1870,8 +1879,8 @@ export default class LinearProjects extends View {
       // A scroll area needs a set height: the box gets one, and the list fills it.
       .child(v_flex().flex_none().relative().h(Math.min(REPO_LIST_MAX_ROWS, matches.length + (filtering ? 0 : 1) + (note ? 1 : 0)) * REPO_ROW)
         .child(v_flex().id("repo-list").size_full().overflow_y_scroll()
-          .when(!filtering, (e) => e.child(row("repo-default", `Default (${picker.fallback})`, !picker.current, (cx) => this.pickRepo(null, cx), true)))
-          .children(matches.map((r) => row(`repo-${r}`, r, r === picker.current, (cx) => this.pickRepo(r, cx))))
+          .when(!filtering, (e) => e.child(row("repo-default", `Default (${repoLabel(picker.fallback)})`, !picker.current, (cx) => this.pickRepo(null, cx), true)))
+          .children(matches.map((r) => row(`repo-${isAllProducts(r) ? "all-products" : r}`, repoLabel(r), r === picker.current, (cx) => this.pickRepo(r, cx))))
           .when(Boolean(note), (e) => e.child(div().h(REPO_ROW).flex_none().px(8).flex().items_center().text_size(11)
             .text_color(this.reposError ? t.ansi1 : t.dim).child(note ?? ""))))
         .child(Scrollbar.vertical("repo-list").absolute().inset_0()));
@@ -1885,7 +1894,7 @@ export default class LinearProjects extends View {
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stop_propagation(); this.openRepoPicker(queue.id, current, fallback, cx); })
       .child(div().text_color(t.muted).child("Repo"))
-      .child(div().text_color(t.foreground).child(current ?? fallback ?? "…"))
+      .child(div().text_color(t.foreground).child(repoLabel(current ?? fallback) ?? "…"))
       .when(!current, (e) => e.child(div().text_color(t.dim).child("default")))
       .child(div().text_size(9).text_color(t.dim).child("▾"));
   }
@@ -1920,6 +1929,8 @@ export default class LinearProjects extends View {
     this.templateInput.set_value(p.template);
     this.localNoteInput.set_value(p.localNote);
     this.cloudNoteInput.set_value(p.cloudNote);
+    this.allLocalNoteInput.set_value(p.allLocalNote);
+    this.allCloudNoteInput.set_value(p.allCloudNote);
     this.handoffNoteInput.set_value(p.handoffNote);
     this.resumeNoteInput.set_value(p.resumeNote);
     this.form = { comments: p.comments };
@@ -1938,12 +1949,12 @@ export default class LinearProjects extends View {
   // The first-message fields as prompt settings, saved or not, for the preview and the save.
   formPrompts() {
     return parsePrompts({ ...promptsToConfig(config.prompts), comments: this.form?.comments ?? config.prompts.comments,
-      firstMessage: { template: this.templateInput.value(), localNote: this.localNoteInput.value(), cloudNote: this.cloudNoteInput.value(), handoffNote: this.handoffNoteInput.value(), resumeNote: this.resumeNoteInput.value() } });
+      firstMessage: { template: this.templateInput.value(), localNote: this.localNoteInput.value(), cloudNote: this.cloudNoteInput.value(), allLocalNote: this.allLocalNoteInput.value(), allCloudNote: this.allCloudNoteInput.value(), handoffNote: this.handoffNoteInput.value(), resumeNote: this.resumeNoteInput.value() } });
   }
 
   firstMessageChanged() {
     const now = this.formPrompts(), saved = config.prompts;
-    return ["template", "localNote", "cloudNote", "handoffNote", "resumeNote", "comments"].some((k) => now[k] !== saved[k]);
+    return ["template", "localNote", "cloudNote", "allLocalNote", "allCloudNote", "handoffNote", "resumeNote", "comments"].some((k) => now[k] !== saved[k]);
   }
 
   saveFirstMessage(cx) {
@@ -1955,6 +1966,8 @@ export default class LinearProjects extends View {
     this.templateInput.set_value(DEFAULT_PROMPTS.template);
     this.localNoteInput.set_value(DEFAULT_PROMPTS.localNote);
     this.cloudNoteInput.set_value(DEFAULT_PROMPTS.cloudNote);
+    this.allLocalNoteInput.set_value(DEFAULT_PROMPTS.allLocalNote);
+    this.allCloudNoteInput.set_value(DEFAULT_PROMPTS.allCloudNote);
     this.handoffNoteInput.set_value(DEFAULT_PROMPTS.handoffNote);
     this.resumeNoteInput.set_value(DEFAULT_PROMPTS.resumeNote);
     this.form = { comments: DEFAULT_PROMPTS.comments };
@@ -2054,7 +2067,7 @@ export default class LinearProjects extends View {
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stop_propagation(); this.openRepoPicker(SETTINGS_TARGET, config.defaultRepo, "none", cx); })
               .child(div().text_color(t.muted).child("Default repo"))
-              .child(div().text_color(t.foreground).child(config.defaultRepo ?? "none"))
+              .child(div().text_color(t.foreground).child(repoLabel(config.defaultRepo ?? "none")))
               .child(div().text_size(9).text_color(t.dim).child("▾"))))
           .children([this.repoPicker?.target === SETTINGS_TARGET ? this.repoPickerView(t) : null].filter(Boolean))))
         .child(this.settingsGroup("settings-polling", "Polling", t, h_flex().gap(8).items_center()
@@ -2081,6 +2094,8 @@ export default class LinearProjects extends View {
             .children(PLACEHOLDERS.map(([name, about]) => h_flex().gap(6).child(div().flex_none().font_family("monospace").text_color(t.muted).child(name)).child(div().whitespace_normal().child(about)))))
           .child(this.textField("local-note", "{{location}} on this computer", this.localNoteInput, t, { area: true }))
           .child(this.textField("cloud-note", "{{location}} on a cloud instance", this.cloudNoteInput, t, { area: true }))
+          .child(this.textField("all-local-note", "{{location}} on this computer, for All products", this.allLocalNoteInput, t, { area: true }))
+          .child(this.textField("all-cloud-note", "{{location}} on a cloud instance, for All products", this.allCloudNoteInput, t, { area: true }))
           .child(this.textField("handoff-note", "{{handoff}} after a move. {{from}} says where the work was.", this.handoffNoteInput, t, { area: true }))
           .child(this.textField("resume-note", "Instead of the first message, when the agent resumes a backed-up conversation. {{from}} says where it ran; {{location}} is the local or cloud note.", this.resumeNoteInput, t, { area: true }))
           .child(this.stepper("comments", "Newest comments in {{issue}}", String(comments),

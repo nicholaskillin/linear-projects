@@ -70,12 +70,20 @@ export function colorFor(projectId, assigned, active) {
   return SPACE_COLORS.reduce((best, color) => (uses(color) < uses(best) ? color : best));
 }
 
+// The repo choice for issues that can touch any product: no repo and no worktree. The agent starts in
+// the code folder, which holds a checkout of each repo. "*" cannot be a repo that listRepos finds.
+export const ALL_PRODUCTS = "*";
+export const isAllProducts = (repo) => repo === ALL_PRODUCTS;
+export const repoLabel = (repo) => (isAllProducts(repo) ? "All products" : repo);
+
 // The repo that an issue space's folder belongs to: a worktree under .herdr/worktrees/<repo>/…, or a
-// checkout named after the repo, as on a cloud instance. Null for no folder.
-export function repoOfFolder(folder) {
+// checkout named after the repo, as on a cloud instance. A folder named like one of `codeDirs` (the
+// names of the code folders here and on an instance) is ALL_PRODUCTS. Null for no folder.
+export function repoOfFolder(folder, codeDirs = []) {
   if (!folder) return null;
   const parts = folder.replace(/\/+$/, "").split("/"), i = parts.indexOf("worktrees");
-  return i > 0 && parts[i - 1] === ".herdr" && parts[i + 1] ? parts[i + 1] : parts.at(-1) || null;
+  if (i > 0 && parts[i - 1] === ".herdr" && parts[i + 1]) return parts[i + 1];
+  return codeDirs.includes(parts.at(-1)) ? ALL_PRODUCTS : parts.at(-1) || null;
 }
 
 // direnv loads .envrc from a prompt hook, and an agent's shell runs its command before any prompt, so

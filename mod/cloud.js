@@ -32,29 +32,18 @@ const FETCH_TRIES = 12, FETCH_WAIT_S = 10;
 // Claude on a new instance has no skills, has not approved the repo's MCP servers, has not done its
 // first-run onboarding, and does not trust the repo. The script copies the skill (`skillName` and its
 // text `skill`; none when skillName is empty) and sets what `setup` turns on: see DEFAULT_PROMPTS.
-export function setupScript({ codeDir, repo, branch, skillName = "", skill = "", setup = {} }) {
+// With no repo (All products), the agent works in the code folder and checks out the branch itself in
+// each repo it changes, so the script checks out nothing.
+export function setupScript({ codeDir, repo = null, branch, skillName = "", skill = "", setup = {} }) {
   if (skillName && skill.split("\n").includes(SKILL_END)) throw new Error(`the ${skillName} skill contains the heredoc end marker`);
   const state = [setup.skipOnboarding && ".hasCompletedOnboarding = true",
     setup.trustFolder && ".projects[$p] = ((.projects[$p] // {}) + {hasTrustDialogAccepted: true})"].filter(Boolean).join(" | ");
   return [
     "set -e",
-    `path="$HOME/${codeDir}/"${shq(repo)}`,
+    repo ? `path="$HOME/${codeDir}/"${shq(repo)}` : `path="$HOME/${codeDir}"`,
     `cd "$path"`,
-    `branch=${shq(branch)}`,
+    ...(repo ? checkoutLines(branch) : []),
     // Just after an instance starts, its git proxy can refuse a fetch with a 403 for a minute or more.
-    `fetch_origin() { for _ in $(seq ${FETCH_TRIES}); do git fetch -q origin "$@" && return 0; sleep ${FETCH_WAIT_S}; done; git fetch -q origin "$@"; }`,
-    `if [ "$(git branch --show-current)" != "$branch" ]; then`,
-    `  if [ -n "$(git status --porcelain)" ]; then echo "$path has uncommitted changes, so the branch cannot be checked out" >&2; exit 1; fi`,
-    "  fetch_origin",
-    `  if git show-ref --verify --quiet "refs/heads/$branch"; then`,
-    `    git checkout -q "$branch" >/dev/null`,
-    `  elif git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then`,
-    `    fetch_origin "+refs/heads/$branch:refs/remotes/origin/$branch"`,
-    `    git checkout -q -b "$branch" --track "origin/$branch" >/dev/null`,
-    "  else",
-    `    git checkout -q --no-track -b "$branch" origin/HEAD >/dev/null`,
-    "  fi",
-    "fi",
     ...(skillName ? [
       `mkdir -p ~/.claude/skills/${shq(skillName)}`,
       `cat > ~/.claude/skills/${shq(skillName)}/SKILL.md <<'${SKILL_END}'`,
@@ -75,6 +64,27 @@ export function setupScript({ codeDir, repo, branch, skillName = "", skill = "",
   ].join("\n");
 }
 
+// Puts the checkout in $path on the branch, from origin when someone pushed it, else from origin/HEAD.
+function checkoutLines(branch) {
+  return [
+    `branch=${shq(branch)}`,
+    // Just after an instance starts, its git proxy can refuse a fetch with a 403 for a minute or more.
+    `fetch_origin() { for _ in $(seq ${FETCH_TRIES}); do git fetch -q origin "$@" && return 0; sleep ${FETCH_WAIT_S}; done; git fetch -q origin "$@"; }`,
+    `if [ "$(git branch --show-current)" != "$branch" ]; then`,
+    `  if [ -n "$(git status --porcelain)" ]; then echo "$path has uncommitted changes, so the branch cannot be checked out" >&2; exit 1; fi`,
+    "  fetch_origin",
+    `  if git show-ref --verify --quiet "refs/heads/$branch"; then`,
+    `    git checkout -q "$branch" >/dev/null`,
+    `  elif git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then`,
+    `    fetch_origin "+refs/heads/$branch:refs/remotes/origin/$branch"`,
+    `    git checkout -q -b "$branch" --track "origin/$branch" >/dev/null`,
+    "  else",
+    `    git checkout -q --no-track -b "$branch" origin/HEAD >/dev/null`,
+    "  fi",
+    "fi",
+  ];
+}
+
 // The repo's git hooks can print too, so the path has a mark of its own.
 const PATH_MARK = "LINEAR_PROJECTS_FOLDER=";
 export function folderFrom(output) {
@@ -84,10 +94,12 @@ export function folderFrom(output) {
 }
 
 // "dirty", "unpushed <count>" or "clean". Commits count as pushed when origin has them on any branch.
+// A folder that is not a checkout (the code folder of an All products issue) holds nothing to push.
 export function workCheckScript(path) {
   return [
     "set -e",
     `cd ${shq(path)}`,
+    `if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then echo clean; exit 0; fi`,
     `if [ -n "$(git status --porcelain)" ]; then echo dirty; exit 0; fi`,
     "count=$(git rev-list --count HEAD --not --remotes=origin)",
     `if [ "$count" -gt 0 ]; then echo "unpushed $count"; else echo clean; fi`,

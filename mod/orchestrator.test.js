@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readyIssues, repoOfFolder, parseWorktrees, sweepCandidates, worktreeSlug, issueTabs, colorFor, SPACE_COLORS, direnvLaunchArgv } from "./orchestrator.js";
+import { readyIssues, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, issueTabs, colorFor, SPACE_COLORS, direnvLaunchArgv } from "./orchestrator.js";
 
 const ME = "me";
 const issue = (identifier, fields = {}) => ({
@@ -91,6 +91,17 @@ test("the repo of an issue space's folder", () => {
   assert.equal(repoOfFolder("/home/ec2-user/Code/ChurchCenterApp"), "ChurchCenterApp");
   assert.equal(repoOfFolder("/home/ec2-user/Code/calendar/"), "calendar");
   assert.equal(repoOfFolder(null), null);
+});
+
+test("a space in the code folder runs on all products", () => {
+  assert.equal(repoOfFolder("/Users/n/Code", ["Code"]), ALL_PRODUCTS);
+  assert.equal(repoOfFolder("/home/ec2-user/Code/", ["Code"]), ALL_PRODUCTS);
+  assert.equal(repoOfFolder("/Users/n/Code/calendar", ["Code"]), "calendar");
+  assert.equal(repoOfFolder("/Users/n/.herdr/worktrees/calendar/b", ["Code"]), "calendar");
+  assert.equal(repoOfFolder("/Users/n/Code"), "Code", "with no code folders given, the folder is a repo");
+  assert.equal(repoLabel(ALL_PRODUCTS), "All products");
+  assert.equal(repoLabel("calendar"), "calendar");
+  assert.equal(isAllProducts("calendar"), false);
 });
 
 

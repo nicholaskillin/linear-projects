@@ -72,3 +72,12 @@ test("parsePrompts keeps a resume note from the file and fills a missing one", (
   assert.equal(parsePrompts({}).resumeNote, DEFAULT_PROMPTS.resumeNote);
   assert.equal(promptsToConfig(parsePrompts({})).firstMessage.resumeNote, DEFAULT_PROMPTS.resumeNote);
 });
+
+test("an All products start uses the All products note for its host", () => {
+  assert.ok(startTask(issue, DEFAULT_PROMPTS, { all: true }).includes(DEFAULT_PROMPTS.allLocalNote));
+  assert.ok(startTask(issue, DEFAULT_PROMPTS, { all: true, cloud: true }).includes(DEFAULT_PROMPTS.allCloudNote));
+  assert.ok(!startTask(issue, DEFAULT_PROMPTS, { all: true }).includes(DEFAULT_PROMPTS.localNote));
+  const custom = parsePrompts({ firstMessage: { allLocalNote: "Everywhere." } });
+  assert.match(startTask(issue, custom, { all: true, resumed: true, from: "this computer" }), /Everywhere\./);
+  assert.deepEqual(parsePrompts(promptsToConfig(custom)), custom, "the notes save and read back");
+});
