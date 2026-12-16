@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.0 (2026-12-16)
+
+### Queues
+
+- **SLAs.** A queue's page lists each matching issue's SLA, if it has one: the time left, as "SLA 2d left", or "SLA breached 3h ago". It shows in red at high risk or once breached, and in yellow at medium risk.
+- **An SLA condition.** Queues have a new condition, SLA, that matches issues by their SLA status: Breached, High risk, Medium risk, Low risk, or No SLA. For example, "SLA is Breached, High risk" makes a queue for issues whose SLA is about to run out. Thanks to @rdimartino (#1).
+
 ## 2.4.0 (2026-12-16)
 
 ### Polling
