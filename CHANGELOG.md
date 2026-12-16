@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0 (2026-12-16)
+
+### Polling
+
+- **A polling schedule.** Settings → Polling has a new "Schedule" button. Turn it on, pick the days, and set the hours with From and To, in steps of 30 minutes. Times show as 8 AM or 6:30 PM. Queues then poll on their timers only on those days and hours, in this computer's time zone. Outside them, each queue polls as if paused: no poll, or a cleanup-only poll when "Cleanup while paused" is on. When the schedule opens, each queue that is not paused polls at once. Poll now works at any time. Hours whose end is before their start run past midnight, and the same start and end make the whole day. A queue outside the schedule shows "Off schedule" in the list, and its page says when the schedule opens. The schedule is off by default. It is saved as `pollSchedule` in `linear-queues-settings.json`, for example `{ "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:00", "end": "18:00" }`.
+
 ## 2.3.0 (2026-12-10)
 
 ### Repos
