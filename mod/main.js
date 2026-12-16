@@ -15,6 +15,7 @@ import {
   stepPoll, pollLabel,
 } from "./queues.js";
 import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRIORITIES, toConditions, toFilter, toggleValue, projectMatches } from "./conditions.js";
+import { DEFAULT_SCHEDULE, WEEK_ORDER, DAY_LABELS, parseSchedule, scheduleToConfig, inSchedule, nextStart, scheduleLabel, startLabel, timeLabel, stepTime, toggleDay } from "./schedule.js";
 import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToConfig, parseCommand, startTask } from "./prompts.js";
 import { issueTabs, readyIssues, pickupOrder, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
 import { openUrl } from "./open.js";
@@ -55,11 +56,12 @@ const SWEEP_MS = 30 * 60 * 1000;
 // Optional ~/.config/herdr-app/linear-queues-settings.json: { "codeDir": "Code", "defaultRepo": "calendar", "agentHost": "local", "cleanUpWhilePaused": false },
 // plus the prompt settings (see prompts.js). codeDir is under the home folder and holds the repos the
 // repo menu lists. defaultRepo is the repo a queue uses when it picks none. cleanUpWhilePaused makes a
-// paused queue's polls clean up without starting issues. teamViews is read only to
+// paused queue's polls clean up without starting issues. pollSchedule limits the polls that queues run on
+// their timers to some days and hours (see schedule.js); with none, they poll at any time. teamViews is read only to
 // turn old team views into queues. The Settings page writes the file; `raw` keeps keys it does not know.
 const CONFIG_FILE = "linear-queues-settings.json";
 const configPath = () => `${appHome()}/${CONFIG_FILE}`;
-const config = { codeDir: "Code", defaultRepo: null, teamViews: [], agentHost: "local", cleanUpWhilePaused: false, prompts: parsePrompts(), raw: {}, text: null };
+const config = { codeDir: "Code", defaultRepo: null, teamViews: [], agentHost: "local", cleanUpWhilePaused: false, pollSchedule: null, prompts: parsePrompts(), raw: {}, text: null };
 
 function applyConfig(raw) {
   config.raw = raw ?? {};
@@ -68,6 +70,7 @@ function applyConfig(raw) {
   config.teamViews = parseTeamViews(raw?.teamViews);
   config.agentHost = parseHost(raw?.agentHost) ?? "local";
   config.cleanUpWhilePaused = raw?.cleanUpWhilePaused === true;
+  config.pollSchedule = parseSchedule(raw?.pollSchedule);
   config.prompts = parsePrompts(raw ?? {});
 }
 
@@ -484,15 +487,28 @@ export default class LinearProjects extends View {
     return this.polls.get(queueId);
   }
 
-  // Each issue has its own space, so a queue with polling turned on polls on its own clock.
+  // Each issue has its own space, so a queue with polling turned on polls on its own clock. Outside the
+  // polling schedule a queue polls as if paused. When the schedule opens, each queue that is not paused
+  // polls at once, as Resume does, to catch up on what changed while it was closed.
   pollDueQueues(cx) {
-    const now = Date.now();
+    const now = Date.now(), open = inSchedule(config.pollSchedule);
+    const opened = open && this.scheduleOpen === false;
+    this.scheduleOpen = open;
     for (const queue of this.queues ?? []) {
       const { id, pollMinutes, paused } = queue;
-      if (!pollMinutes || now - this.pollClock(id).at < pollMinutes * 60000) continue;
-      if (!paused) this.poll(id, cx);
+      if (!pollMinutes) continue;
+      if (opened && !paused) { this.poll(id, cx); continue; }
+      if (now - this.pollClock(id).at < pollMinutes * 60000) continue;
+      if (!paused && open) this.poll(id, cx);
       else if (config.cleanUpWhilePaused) this.poll(id, cx, { cleanUpOnly: true });
     }
+  }
+
+  // "Outside the polling schedule until Mon 08:00", or null in it.
+  offSchedule() {
+    if (inSchedule(config.pollSchedule)) return null;
+    const start = nextStart(config.pollSchedule);
+    return start ? `Outside the polling schedule until ${startLabel(start)}` : "The polling schedule has no days";
   }
 
   // Resume polls at once, so the queue catches up on what changed while it was paused.
@@ -569,7 +585,10 @@ export default class LinearProjects extends View {
       swept.length && `swept ${swept.length} old worktree${swept.length === 1 ? "" : "s"}`,
       ended.length && `ended the cloud agent${ended.length === 1 ? "" : "s"} for ${ended.join(", ")}`,
     ].filter(Boolean).join(" · ");
-    if (cleanUpOnly) { report.log("The queue is paused, so this poll only cleans up and starts no issue."); return summary(); }
+    if (cleanUpOnly) {
+      report.log(this.queueById(queueId)?.paused ? "The queue is paused, so this poll only cleans up and starts no issue." : "It is outside the polling schedule, so this poll only cleans up and starts no issue.");
+      return summary();
+    }
     const tabIdents = new Set(spaces().flatMap((s) => s.tabs.map(identifierOf)).filter(Boolean));
     const ready = readyIssues(issues, { tabIdents, viewerId: this.viewerId }).filter((i) => !this.moving.has(i.identifier)), free = Math.max(0, maxAgents - openTabs);
     const picks = ready.slice(0, free);
@@ -1338,6 +1357,8 @@ export default class LinearProjects extends View {
     const nextMinutes = Math.max(0, Math.ceil((clock.at + queue.pollMinutes * 60000 - Date.now()) / 60000));
     const next = `next in ${nextMinutes ? pollLabel(nextMinutes) : "<1m"}`;
     if (queue.paused) return config.cleanUpWhilePaused && queue.pollMinutes ? `Paused, cleanup only · ${last} · ${next}` : `Paused · ${last}`;
+    const off = queue.pollMinutes && this.offSchedule();
+    if (off) return config.cleanUpWhilePaused ? `${off}, cleanup only · ${last} · ${next}` : `${off} · ${last}`;
     return queue.pollMinutes ? `${last} · ${next}` : last;
   }
 
@@ -1413,7 +1434,10 @@ export default class LinearProjects extends View {
   queueRow(queue, t) {
     const running = spaces().filter((s) => issueQueueOf(s) === queue.id).length;
     const host = (queue.host ?? config.agentHost) === "cloud" ? "Cloud" : "Local";
-    const meta = [queue.paused ? (config.cleanUpWhilePaused && queue.pollMinutes ? "Paused, cleanup only" : "Paused") : queue.pollMinutes ? `Polls every ${pollLabel(queue.pollMinutes)}` : "Polling off",
+    const meta = [queue.paused ? (config.cleanUpWhilePaused && queue.pollMinutes ? "Paused, cleanup only" : "Paused")
+      : !queue.pollMinutes ? "Polling off"
+      : !inSchedule(config.pollSchedule) ? (config.cleanUpWhilePaused ? "Off schedule, cleanup only" : "Off schedule")
+      : `Polls every ${pollLabel(queue.pollMinutes)}`,
       `${running}/${queue.maxAgents} agents`, host].join(" · ");
     return v_flex().id(`queue-${queue.id}`).flex_none().px(10).py(7).gap(3).rounded(7).cursor_pointer()
       .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.go({ kind: "queue", id: queue.id }, cx))
@@ -2027,6 +2051,27 @@ export default class LinearProjects extends View {
       .when(this.skills == null, (e) => e.child(div().px(8).text_size(11).text_color(t.dim).child("Loading skills…")));
   }
 
+  // The polling schedule, on the Settings page. Each change saves at once.
+  scheduleSettings(t) {
+    const s = config.pollSchedule, save = (next, cx) => this.saveSetting({ pollSchedule: scheduleToConfig(next) }, cx);
+    const hint = !s ? "Queues poll on their timers at any time."
+      : `Queues poll on their timers only in these hours: ${scheduleLabel(s)}, in this computer's time zone. Outside it, a queue polls as if paused${config.cleanUpWhilePaused ? ", so its polls only clean up" : ""}. When the schedule opens, each queue polls at once. Poll now works at any time.${s.end < s.start ? " The hours run past midnight into the next day." : ""}`;
+    const day = (d) => div().id(`schedule-day-${d}`).flex_none().w(34).h(22).flex().items_center().justify_center().rounded(5).border_1()
+      .cursor_pointer().text_size(11)
+      .when(s.days.includes(d), (e) => e.bg(t.accent).border_color(t.accent).text_color(t.accent_foreground))
+      .when(!s.days.includes(d), (e) => e.border_color(t.border).text_color(t.muted).hover((x) => x.bg(t.raised).text_color(t.foreground)))
+      .on_click((_e, cx) => save({ ...s, days: toggleDay(s.days, d) }, cx)).child(DAY_LABELS[d]);
+    return v_flex().gap(6)
+      .child(h_flex().gap(8).items_center()
+        .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(hint))
+        .child(this.button("poll-schedule", s ? "Schedule: On" : "Schedule: Off", (cx) => save(s ? null : DEFAULT_SCHEDULE, cx), t, { accent: Boolean(s) })))
+      .when(Boolean(s), (e) => e
+        .child(h_flex().flex_wrap().gap(4).children(WEEK_ORDER.map(day)))
+        .child(h_flex().flex_wrap().gap_x(10).gap_y(5).items_center()
+          .child(this.stepper("schedule-start", "From", timeLabel(s?.start ?? 0), (dir, cx) => save({ ...s, start: stepTime(s.start, dir) }, cx), t))
+          .child(this.stepper("schedule-end", "To", timeLabel(s?.end ?? 0), (dir, cx) => save({ ...s, end: stepTime(s.end, dir) }, cx), t))));
+  }
+
   toggleRow(id, label, hint, on, onClick, t) {
     return h_flex().id(id).gap(8).items_start().cursor_pointer().on_click((_e, cx) => onClick(cx))
       .child(div().size(14).mt(1).flex().flex_none().items_center().justify_center().rounded(3).border_1()
@@ -2070,12 +2115,14 @@ export default class LinearProjects extends View {
               .child(div().text_color(t.foreground).child(repoLabel(config.defaultRepo ?? "none")))
               .child(div().text_size(9).text_color(t.dim).child("▾"))))
           .children([this.repoPicker?.target === SETTINGS_TARGET ? this.repoPickerView(t) : null].filter(Boolean))))
-        .child(this.settingsGroup("settings-polling", "Polling", t, h_flex().gap(8).items_center()
-          .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(config.cleanUpWhilePaused
-            ? "A paused queue still polls on its timer, but its polls only clean up Done and Canceled issues. They start no issue."
-            : "A paused queue does not poll."))
-          .child(this.button("clean-up-while-paused", config.cleanUpWhilePaused ? "Cleanup while paused: On" : "Cleanup while paused: Off",
-            (cx) => this.saveSetting({ cleanUpWhilePaused: !config.cleanUpWhilePaused }, cx), t, { accent: config.cleanUpWhilePaused }))))
+        .child(this.settingsGroup("settings-polling", "Polling", t, v_flex().gap(8)
+          .child(h_flex().gap(8).items_center()
+            .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(config.cleanUpWhilePaused
+              ? "A paused queue still polls on its timer, but its polls only clean up Done and Canceled issues. They start no issue."
+              : "A paused queue does not poll."))
+            .child(this.button("clean-up-while-paused", config.cleanUpWhilePaused ? "Cleanup while paused: On" : "Cleanup while paused: Off",
+              (cx) => this.saveSetting({ cleanUpWhilePaused: !config.cleanUpWhilePaused }, cx), t, { accent: config.cleanUpWhilePaused })))
+          .child(this.scheduleSettings(t))))
         .child(this.settingsGroup("settings-skill", "Skill", t, v_flex().gap(6)
           .child(div().whitespace_normal().text_color(t.dim).child("The first message runs this skill, for example /start-issue CAL-123. The skills are the folders in ~/.claude/skills. Cloud instances get a copy of the skill at each start."))
           .child(h_flex().flex_wrap().gap(6).items_center()

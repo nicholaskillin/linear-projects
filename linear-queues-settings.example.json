@@ -2,5 +2,6 @@
   "codeDir": "Code",
   "defaultRepo": "calendar",
   "agentHost": "local",
-  "cleanUpWhilePaused": false
+  "cleanUpWhilePaused": false,
+  "pollSchedule": { "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:00", "end": "18:00" }
 }
