@@ -2,9 +2,15 @@
 // No Herdr imports, so `node --test` can load this file.
 import { identifierOf, milestoneNumber } from "./linear.js";
 
-export const issueTabs = (space) => (space?.tabs ?? [])
-  .map((tab) => ({ tab, ident: identifierOf(tab) }))
-  .filter((t) => t.ident);
+// A start names the space and its agent's tab after the issue. The tab closes when the agent exits, but
+// the space stays while another tab is open in it, so a slot goes by the space's name.
+export const issueSpaces = (spaces) => spaces
+  .map((space) => ({ space, ident: identifierOf(space) }))
+  .filter((s) => s.ident);
+
+// The issues that already have a space: one named after it, or a tab named after it in any space.
+export const issuesWithSpaces = (spaces) =>
+  new Set(spaces.flatMap((s) => [s, ...(s.tabs ?? [])].map(identifierOf)).filter(Boolean));
 
 const milestoneRank = (issue) => (!issue.milestone ? 2 : milestoneNumber(issue.milestone.name) == null ? 1 : 0);
 // Linear's priority 0 is "no priority"; it goes after Low (4).
@@ -32,9 +38,9 @@ export const pickupOrder = (viewerId) => (a, b) => assigneeRank(a, viewerId) - a
 
 // The queue's filter decides which issues a poll may start; its default conditions keep to Todo issues
 // that are unassigned or yours and not blocked. A poll starts those that have no space yet.
-export function readyIssues(issues, { tabIdents, viewerId = null }) {
+export function readyIssues(issues, { withSpaces, viewerId = null }) {
   return issues
-    .filter((i) => !tabIdents.has(i.identifier))
+    .filter((i) => !withSpaces.has(i.identifier))
     .sort(pickupOrder(viewerId));
 }
 

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, chmodSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readyIssues, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, issueTabs, colorFor, SPACE_COLORS, direnvLaunchArgv } from "./orchestrator.js";
+import { readyIssues, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, issueSpaces, issuesWithSpaces, colorFor, SPACE_COLORS, direnvLaunchArgv } from "./orchestrator.js";
 
 const ME = "me";
 const issue = (identifier, fields = {}) => ({
@@ -13,9 +13,9 @@ const issue = (identifier, fields = {}) => ({
 });
 const milestone = (name, sortOrder = 0) => ({ id: name, name, sortOrder });
 
-test("ready issues are the issues the filter found that have no tab yet", () => {
+test("ready issues are the issues the filter found that have no space yet", () => {
   const issues = [issue("CAL-1"), issue("CAL-5"), issue("CAL-6", { assigneeId: null })];
-  const ready = readyIssues(issues, { tabIdents: new Set(["CAL-5"]), viewerId: ME });
+  const ready = readyIssues(issues, { withSpaces: new Set(["CAL-5"]), viewerId: ME });
   assert.deepEqual(ready.map((i) => i.identifier), ["CAL-1", "CAL-6"]);
 });
 
@@ -26,7 +26,7 @@ test("my issues start before unassigned ones, and those before other people's", 
     issue("mine-low", { priority: 4 }),
     issue("mine-urgent", { priority: 1 }),
   ];
-  assert.deepEqual(readyIssues(issues, { tabIdents: new Set(), viewerId: ME }).map((i) => i.identifier),
+  assert.deepEqual(readyIssues(issues, { withSpaces: new Set(), viewerId: ME }).map((i) => i.identifier),
     ["mine-urgent", "mine-low", "unassigned-urgent", "theirs"]);
 });
 
@@ -40,7 +40,7 @@ test("order: numbered milestones, unnumbered, none; then priority; then Linear o
     issue("m2-urgent-second", { milestone: milestone("2. Feed"), priority: 1, sortOrder: 5 }),
     issue("m2-urgent-first", { milestone: milestone("2. Feed"), priority: 1, sortOrder: -5 }),
   ];
-  assert.deepEqual(readyIssues(issues, { tabIdents: new Set() }).map((i) => i.identifier),
+  assert.deepEqual(readyIssues(issues, { withSpaces: new Set() }).map((i) => i.identifier),
     ["m2-urgent-first", "m2-urgent-second", "m2-low", "m2-nopriority", "m10", "unnumbered", "none"]);
 });
 
@@ -57,9 +57,25 @@ test("worktree slug follows Herdr's convention", () => {
   assert.equal(worktreeSlug("dev/cal-123-fix feed!"), "dev-cal-123-fix-feed");
 });
 
-test("issue tabs are named tabs that start with an issue ID", () => {
-  const space = { tabs: [{ name: "CAL-1 fix", named: true }, { name: "Orchestrator", named: true }, { name: "CAL-2", named: false }] };
-  assert.deepEqual(issueTabs(space).map((t) => t.ident), ["CAL-1"]);
+// The space a start opened, after its agent exited and closed the issue tab, with a shell tab left open.
+const afterAgentExited = { name: "CAL-1 Fix the feed", named: true, tabs: [{ name: "1", named: false }] };
+
+test("issue spaces are named spaces that start with an issue ID", () => {
+  const spaces = [
+    { name: "CAL-1 Fix the feed", named: true, tabs: [{ name: "CAL-1", named: true }] },
+    { name: "calendar", named: false, tabs: [{ name: "CAL-2", named: true }] },
+    { name: "CAL-3", named: false, tabs: [] },
+  ];
+  assert.deepEqual(issueSpaces(spaces).map((s) => s.ident), ["CAL-1"]);
+});
+
+test("an issue space holds its slot after its issue tab closes", () => {
+  assert.deepEqual(issueSpaces([afterAgentExited]).map((s) => s.ident), ["CAL-1"]);
+});
+
+test("an issue has a space when a space or a tab in any space is named after it", () => {
+  const spaces = [afterAgentExited, { name: "calendar", named: false, tabs: [{ name: "CAL-2", named: true }, { name: "CAL-9", named: false }] }];
+  assert.deepEqual([...issuesWithSpaces(spaces)].sort(), ["CAL-1", "CAL-2"]);
 });
 
 test("sweep candidates are unused linked worktrees on a branch under the root", () => {
