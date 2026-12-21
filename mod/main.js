@@ -17,7 +17,7 @@ import {
 import { FIELDS, PROJECT_FIELDS, DEFAULT_PROJECT_FILTERS, NONE, ME, BLOCKED, PRIORITIES, SLA_STATUSES, toConditions, toFilter, toggleValue, projectMatches } from "./conditions.js";
 import { DEFAULT_SCHEDULE, WEEK_ORDER, DAY_LABELS, parseSchedule, scheduleToConfig, inSchedule, nextStart, scheduleLabel, startLabel, timeLabel, stepTime, toggleDay } from "./schedule.js";
 import { DEFAULT_PROMPTS, PLACEHOLDERS, MAX_COMMENTS, parsePrompts, promptsToConfig, parseCommand, startTask } from "./prompts.js";
-import { issueTabs, readyIssues, pickupOrder, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
+import { issueSpaces, issuesWithSpaces, readyIssues, pickupOrder, repoOfFolder, ALL_PRODUCTS, isAllProducts, repoLabel, parseWorktrees, sweepCandidates, worktreeSlug, colorFor, direnvLaunchArgv } from "./orchestrator.js";
 import { openUrl } from "./open.js";
 import { HOSTS, AWS_PROFILE, awsLoginCheckScript, parseHost, machineName, isCloudSpace, setupScript, folderFrom, workCheckScript, instanceWorkCheckScript, workAtRisk } from "./cloud.js";
 import { TRANSCRIPTS_DIR, projectDirName, backupScript, restoreScript, sessionFrom, canResume, resumeArgv } from "./transcripts.js";
@@ -556,29 +556,30 @@ export default class LinearProjects extends View {
     const { maxAgents } = this.queueById(queueId);
 
     const openIdents = new Set(issues.map((i) => i.identifier)), queueSpaces = this.queueSpaces(queueId);
-    const tabs = queueSpaces.flatMap((s) => issueTabs(s).map((t) => ({ ...t, space: s }))), cleaned = [];
-    const leftOpen = tabs.filter((t) => !openIdents.has(t.ident));
-    report.log(`The filter finds ${issues.length} open issue${issues.length === 1 ? "" : "s"}. ${tabs.length} running${leftOpen.length ? `, ${leftOpen.length} of them not found by the filter now` : ""}.`);
-    for (const { tab, ident, space: tabSpace } of leftOpen) {
+    const running = issueSpaces(queueSpaces), cleaned = [];
+    const leftOpen = running.filter((r) => !openIdents.has(r.ident));
+    report.log(`The filter finds ${issues.length} open issue${issues.length === 1 ? "" : "s"}. ${running.length} running${leftOpen.length ? `, ${leftOpen.length} of them not found by the filter now` : ""}.`);
+    for (const { space, ident } of leftOpen) {
       report.step(`Checking whether ${ident} is closed`);
       const issue = (await gql(this.apiKey, ISSUE_STATE_QUERY, { id: ident }).catch(() => null))?.issue;
       if (!issue) { report.log(`Could not read ${ident} from Linear, so its space stays.`, "error"); continue; }
       // For example, the start assigned it to you and the filter finds only unassigned issues.
       if (!CLOSED_STATE_TYPES.includes(issue.state.type)) { report.log(`${ident} is still open, so its space stays.`); continue; }
-      const agent = agents().find((a) => a.tab === tab.id);
-      if (agent && AGENT_BUSY.includes(agent.status)) { report.log(`${ident} is closed, but its agent is ${agent.status}. The next poll tries again.`); continue; }
-      if (isCloudSpace(tabSpace) && this.awsExpired) { report.log(`${ident} is closed, but your AWS login expired. Its cloud agent ends after you log in.`); continue; }
+      // Closing the space ends every terminal in it, not only the issue tab's.
+      const agent = agents().find((a) => a.space === space.id && AGENT_BUSY.includes(a.status));
+      if (agent) { report.log(`${ident} is closed, but its agent is ${agent.status}. The next poll tries again.`); continue; }
+      if (isCloudSpace(space) && this.awsExpired) { report.log(`${ident} is closed, but your AWS login expired. Its cloud agent ends after you log in.`); continue; }
       report.step(`Cleaning up ${ident}`);
-      const done = isCloudSpace(tabSpace) ? await this.cleanUpCloud(tabSpace, ident, issue.branchName, report) : await this.cleanUpIssueSpace(tabSpace, ident, issue.branchName);
+      const done = isCloudSpace(space) ? await this.cleanUpCloud(space, ident, issue.branchName, report) : await this.cleanUpIssueSpace(space, ident, issue.branchName);
       if (done) { cleaned.push(ident); setIssueOverride(ident, null); await this.dropTranscripts(ident); report.log(`Cleaned up ${ident}.`); }
     }
     const swept = await this.sweepOrphans(report);
     const ended = await this.sweepCloudMachines(report);
     await this.backUpCloudAgents(queueSpaces.filter((s) => !cleaned.includes(identifierOf(s))), report);
 
-    const openTabs = tabs.length - cleaned.length;
+    const inUse = running.length - cleaned.length;
     const summary = (started = []) => [
-      `${openTabs + started.length}/${maxAgents} agents`,
+      `${inUse + started.length}/${maxAgents} agents`,
       cleanUpOnly && "cleanup only",
       started.length && `started ${started.join(", ")}`,
       cleaned.length && `cleaned up ${cleaned.join(", ")}`,
@@ -589,8 +590,8 @@ export default class LinearProjects extends View {
       report.log(this.queueById(queueId)?.paused ? "The queue is paused, so this poll only cleans up and starts no issue." : "It is outside the polling schedule, so this poll only cleans up and starts no issue.");
       return summary();
     }
-    const tabIdents = new Set(spaces().flatMap((s) => s.tabs.map(identifierOf)).filter(Boolean));
-    const ready = readyIssues(issues, { tabIdents, viewerId: this.viewerId }).filter((i) => !this.moving.has(i.identifier)), free = Math.max(0, maxAgents - openTabs);
+    const withSpaces = issuesWithSpaces(spaces());
+    const ready = readyIssues(issues, { withSpaces, viewerId: this.viewerId }).filter((i) => !this.moving.has(i.identifier)), free = Math.max(0, maxAgents - inUse);
     const picks = ready.slice(0, free);
     if (!ready.length) report.log("No issue is ready: each one the filter finds already has a space.");
     else if (!free) report.log(`${ready.length} ready, but all ${maxAgents} slots are in use.`);
